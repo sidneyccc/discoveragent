@@ -5,7 +5,8 @@
 const { ApiError, recordApiUsage, enforceRateLimit, getClientIpFromReq } = require('../backend/api-core');
 const { runDueCrawls } = require('../backend/entertainment/crawler');
 const { getEntertainmentPayload, recordVisit, isDatabaseConfigured } = require('../backend/entertainment/service');
-const { getImage, coverStatus } = require('../backend/entertainment/images');
+const { getImage, coverStatus, ensureCovers } = require('../backend/entertainment/images');
+const { query } = require('../backend/entertainment/db');
 const { runDiscovery, followDiscovery, dismissDiscovery, unfollowShow } = require('../backend/entertainment/discovery');
 
 function cors(res) {
@@ -55,7 +56,10 @@ module.exports = async function handler(req, res) {
       if (action === 'discover') result = { discovery: await runDiscovery() };
       else if (action === 'follow') result = { followed: await followDiscovery(Number(body.id)) };
       else if (action === 'dismiss') result = { dismissed: await dismissDiscovery(Number(body.id)) };
-      else if (action === 'unfollow') result = { unfollowed: await unfollowShow(String(body.slug || '')) };
+      else if (action === 'retry-covers') {
+        await query('DELETE FROM images WHERE bytes IS NULL');
+        result = { covers: await ensureCovers({ limit: 6, budgetMs: 40000 }) };
+      } else if (action === 'unfollow') result = { unfollowed: await unfollowShow(String(body.slug || '')) };
       else result = { crawl: await runDueCrawls({ budgetMs: 45000, limit: 12 }) };
     } else if (String(q.visit || '') === '1') {
       await recordVisit();

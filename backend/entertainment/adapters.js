@@ -336,6 +336,8 @@ async function findCoverImage(show) {
 Show: ${show.title}${show.aliases && show.aliases.length ? ` (also known as: ${show.aliases.join(', ')})` : ''}
 Platform: ${show.platform || 'unknown'}
 Look at its 豆瓣, 百度百科, platform page (红果, 抖音, B站, 优酷, 腾讯视频, 爱奇艺), or news articles about it.
+红果短剧 / 番茄 covers are usually hosted on fqnovelpic.com or byteimg.com; news articles on sina, qq, 163 or sohu
+often include the poster too. Web-fetch a page to read its real image URLs instead of guessing them.
 Only return images that really are this show's poster or key art (not a logo, avatar or unrelated picture).
 Give up to 4 direct image URLs (.jpg/.png/.webp, preferably large) and up to 4 pages that show the poster.
 Reply with ONLY one JSON object:

@@ -159,6 +159,7 @@ async function findAndCache(r) {
       // next source
     }
   }
+  let aiNote = '';
   if (process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY) {
     try {
       const ai = await findCoverImage({ title: r.title, aliases: r.aliases, platform: r.platform });
@@ -169,11 +170,12 @@ async function findAndCache(r) {
         hit = og && (await tryUrls([og], 'ai-page'));
         if (hit) return hit;
       }
-    } catch {
-      // fall through
+      aiNote = ` (AI: ${ai.images.length} images, ${ai.pages.length} pages)`;
+    } catch (error) {
+      aiNote = ` (AI failed: ${String((error && error.message) || error).slice(0, 120)})`;
     }
   }
-  return { error: tried.length ? `none of ${tried.length} candidates downloaded` : 'no cover found' };
+  return { error: (tried.length ? `none of ${tried.length} candidates downloaded` : 'no cover found') + aiNote };
 }
 
 // Caches covers for shows and discoveries that don't have one yet. Failed items retry after 3 days.
