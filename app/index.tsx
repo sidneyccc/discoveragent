@@ -621,7 +621,16 @@ export default function HomeScreen() {
     }
   };
 
+  // Top stories' "Learn more" details are pre-generated on the server; keep them so taps are instant.
+  const seedNewsDetail = (card: unknown, detail: unknown) => {
+    if (typeof card !== 'string' || typeof detail !== 'string' || !card.trim() || !detail.trim()) return;
+    newsDetailCacheRef.current.set(getNewsDetailCacheKey(card.trim()), detail);
+  };
+
   const applyWorkflowResponse = (data: any, cacheHitOverride?: boolean) => {
+    if (Array.isArray(data?.newsDetails)) {
+      data.newsDetails.forEach((entry: any) => seedNewsDetail(entry?.card, entry?.detail));
+    }
     const summaries = Array.isArray(data?.sourceSummaries) ? data.sourceSummaries : [];
     setAllSourceSummaries(summaries);
     setWorkflowGeneratedAt(typeof data?.generatedAt === 'string' ? data.generatedAt : '');
@@ -658,6 +667,7 @@ export default function HomeScreen() {
     (item) => !item.error && item.isDisplayable !== false && item.summary
   );
 
+  // Keep identical to buildNewsDetailPrompt() in backend/api-core.js (server pre-generates the top 3).
   const buildNewsDetailPrompt = (newsItemText: string) => `
 ${isZh ? '你是一位新闻分析助手，帮助用户理解一条被选中的新闻。' : 'You are helping the user understand a ranked news item.'}
 
@@ -1060,6 +1070,8 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
               setShowSourceSummaries(true);
               setStreamProgress({ ready: readyNames.size, total: totalSources });
             }
+          } else if (event.type === 'detail') {
+            seedNewsDetail(event.card, event.detail);
           } else if (event.type === 'clustered' && typeof event.clustered === 'string') {
             setClusteredSourcesResult(event.clustered.trim());
             if (typeof event.generatedAt === 'string') setWorkflowGeneratedAt(event.generatedAt);

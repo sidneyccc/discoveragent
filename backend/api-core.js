@@ -1276,6 +1276,56 @@ Task:
   return { summary, aiCall: true };
 }
 
+const TOP_NEWS_DETAIL_COUNT = 3;
+
+// Same split as splitRankedClusters() in app/index.tsx, so cards match exactly.
+function splitRankedClusterBlocks(text) {
+  const normalized = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+  return Array.from(normalized.matchAll(/(?:^|\n)(\d+[.)]\s[\s\S]*?)(?=\n\d+[.)]\s|$)/g))
+    .map((m) => (m[1] || '').trim())
+    .filter(Boolean);
+}
+
+// Must stay byte-identical to buildNewsDetailPrompt() in app/index.tsx: the /api/ask cache
+// is keyed by this text, so a precomputed detail is an instant cache hit when tapped.
+function buildNewsDetailPrompt(newsItemText, preferredLanguage) {
+  const isZh = normalizePreferredLanguage(preferredLanguage).toLowerCase().startsWith('zh');
+  return `
+${isZh ? '你是一位新闻分析助手，帮助用户理解一条被选中的新闻。' : 'You are helping the user understand a ranked news item.'}
+
+${isZh ? '用户选中的新闻内容：' : 'Ranked news item selected by user:'}
+${newsItemText}
+
+${isZh ? '任务：' : 'Task:'}
+${isZh ? '1) 只提供事实性信息，不要提出新问题、建议、观点或洞察。' : '1) Provide factual information only. Do not pose new questions, suggestions, opinions, or insights.'}
+${isZh ? '2) 尽可能详细地补充事件背景、时间线、涉及方、公开数据与已知进展。' : '2) Add as much detail as possible: background, timeline, involved parties, public data, and known developments.'}
+${isZh ? '3) 使用清晰结构输出：概述、关键事实、时间线、当前状态、不确定信息。' : '3) Use a clear structure: overview, key facts, timeline, current status, and uncertainties.'}
+${isZh ? '4) 不要做价值判断，不要提供行动建议。' : '4) Do not make value judgments and do not provide recommendations.'}
+${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.'}
+`.trim();
+}
+
+// Pre-generates the "Learn more" detail for the top ranked stories (once per refresh,
+// shared by everyone via the digest and the ask cache). Failures are skipped.
+async function precomputeTopNewsDetails({ clustered, preferredLanguage, emit }) {
+  const cards = splitRankedClusterBlocks(clustered).slice(0, TOP_NEWS_DETAIL_COUNT);
+  const results = await Promise.all(
+    cards.map(async (card, idx) => {
+      try {
+        const { answer } = await ask(buildNewsDetailPrompt(card, preferredLanguage));
+        if (!answer) return null;
+        const entry = { rank: idx + 1, card, detail: answer };
+        emit({ type: 'detail', ...entry });
+        return entry;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return results.filter(Boolean);
+}
+
 async function runSourceWorkflow({ sources, preferredLanguage, emit = () => {} }) {
   const startedAt = Date.now();
   const workflowGeneratedAt = new Date().toISOString();
@@ -1341,21 +1391,27 @@ async function runSourceWorkflow({ sources, preferredLanguage, emit = () => {} }
       emit({ type: 'clustered', clustered: res.clustered || '', generatedAt: workflowGeneratedAt });
       return res;
     });
+    // As soon as ranking is done, pre-generate details for the top stories.
+    const detailsPromise = clusteringPromise.then((res) =>
+      res.clustered ? precomputeTopNewsDetails({ clustered: res.clustered, preferredLanguage, emit }) : []
+    );
 
-    const [perSource, clusteredRes] = await Promise.all([
+    const [perSource, clusteredRes, newsDetails] = await Promise.all([
       Promise.all(perSourceTasks.map((task) => task.summaryPromise)),
       clusteringPromise,
+      detailsPromise,
     ]);
     const clustered = clusteredRes.clustered || '';
     const sourceSummaries = fetched.map((entry, idx) => toEntry(entry, perSource[idx]));
 
     const failedCount = sourceSummaries.filter((s) => s.error).length;
     const hiddenCount = sourceSummaries.filter((s) => !s.error && s.isDisplayable === false).length;
-    const aiCalls = perSource.filter((r) => r && r.aiCall).length + (usable.length ? 1 : 0);
+    const aiCalls = perSource.filter((r) => r && r.aiCall).length + (usable.length ? 1 : 0) + newsDetails.length;
 
     const result = {
       sourceSummaries,
       clustered,
+      newsDetails,
       meta: {
         totalSources: sourceSummaries.length,
         fetchedCount: sourceSummaries.length - failedCount,
@@ -1589,6 +1645,7 @@ module.exports = {
   categorizeSourceSummaries,
   getSourceWorkflow,
   runUsageAwareRefresh,
+  buildNewsDetailPrompt,
   getFreshnessPolicy,
   transcribe,
   recordApiUsage,

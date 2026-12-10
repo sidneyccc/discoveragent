@@ -50,7 +50,9 @@ How often refreshes happen follows how much the app is used:
 | Idle: not opened for 24h+ | Background refresh paused; the next visit shows the last digest instantly and refreshes it in the background |
 
 - The page checks freshness when it opens and when the tab becomes visible again (no timers).
-- Tapping a ranked news card is the only thing that requests AI detail for it (no automatic prefetch).
+- The "Learn more" detail for the **top 3** ranked stories is generated on the server right after ranking
+  (once per refresh, stored with the digest and in the ask cache), so opening them is instant. Other cards
+  request their detail only when tapped.
 - "Discover Latest Highlights" always forces a rebuild.
 
 Per-source feed configuration lives in `backend/news-sources.js` (`SOURCE_FEEDS`). Reuters and AP have no

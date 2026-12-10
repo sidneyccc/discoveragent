@@ -72,7 +72,7 @@ Scheduled refresh (`runUsageAwareRefresh`):
 
 Frontend:
 - Checks freshness on mount and when the tab becomes visible; no polling interval.
-- News-card detail is fetched only when tapped (no automatic prefetch).
+- Top 3 news-card details are pre-generated server-side after ranking (`precomputeTopNewsDetails`), streamed as `detail` events, returned as `newsDetails`, and written to the ask cache with a prompt identical to the client's `buildNewsDetailPrompt`. Other cards are fetched only when tapped.
 - `Discover Latest Highlights` forces a rebuild.
 
 ## 5. Data and State
