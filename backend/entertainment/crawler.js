@@ -59,12 +59,18 @@ async function loadDueTargets({ limit, force, slugs }) {
   return rows;
 }
 
+// Due crawls plus recent episodes still waiting for a recap attempt.
 async function countDueTargets() {
   const { rows } = await query(
-    `SELECT count(*)::int AS n FROM crawl_targets t JOIN show_sources s ON s.id = t.show_source_id AND s.enabled
-       JOIN shows sh ON sh.id = s.show_id AND sh.active WHERE t.next_run_at <= now()`
+    `SELECT (SELECT count(*) FROM crawl_targets t JOIN show_sources s ON s.id = t.show_source_id AND s.enabled
+               JOIN shows sh ON sh.id = s.show_id AND sh.active WHERE t.next_run_at <= now())
+          + (SELECT count(*) FROM episodes e JOIN shows sh ON sh.id = e.show_id AND sh.active
+              WHERE e.summary IS NULL AND COALESCE(e.aired_at, e.first_seen_at) > now() - interval '21 days'
+                AND (SELECT count(*) FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%') < 3
+                AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%'
+                                  AND a.created_at > now() - interval '2 days')) AS n`
   );
-  return rows[0].n;
+  return Number(rows[0].n);
 }
 
 async function storeResult(row, result) {
@@ -240,7 +246,7 @@ async function runDueCrawls({ limit = 12, budgetMs = 45000, force = false, slugs
 }
 
 // Recaps for recently aired episodes that have none, newest first. Each episode is tried
-// once (ai_tasks remembers attempts), so a missing recap never costs more than one search.
+// at most 3 times, 2 days apart (guides for a new episode often appear a few days later).
 async function fillEpisodeRecaps({ limit = 4, budgetMs = 40000 } = {}) {
   if (!(process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY)) return [];
   const started = Date.now();
@@ -249,7 +255,9 @@ async function fillEpisodeRecaps({ limit = 4, budgetMs = 40000 } = {}) {
             sh.aliases, sh.platform
        FROM episodes e JOIN shows sh ON sh.id = e.show_id AND sh.active
       WHERE e.summary IS NULL AND COALESCE(e.aired_at, e.first_seen_at) > now() - interval '21 days'
-        AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash = 'ep:' || e.id::text)
+        AND (SELECT count(*) FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%') < 3
+        AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%'
+                          AND a.created_at > now() - interval '2 days')
       ORDER BY COALESCE(e.aired_at, e.first_seen_at) DESC
       LIMIT $1`,
     [limit]
@@ -265,7 +273,7 @@ async function fillEpisodeRecaps({ limit = 4, budgetMs = 40000 } = {}) {
         await query(
           `INSERT INTO ai_tasks (kind, input_hash, prompt_version, provider, model, output)
            VALUES ('episode_recap', $1, $2, 'claude', $3, $4) ON CONFLICT DO NOTHING`,
-          [`ep:${r.episode_id}`, RECAP_PROMPT_VERSION, res.model, { summary: res.summary }]
+          [`ep:${r.episode_id}:${Date.now()}`, RECAP_PROMPT_VERSION, res.model, { summary: res.summary }]
         );
         if (res.summary) await query('UPDATE episodes SET summary = $2, updated_at = now() WHERE id = $1 AND summary IS NULL', [r.episode_id, res.summary]);
         return { show: r.show_title, number: r.number, found: Boolean(res.summary) };
