@@ -574,6 +574,21 @@ function getSourceSummaryCacheKey({ sourceName, sourceUrl, preferredLanguage }) 
   return `${PROMPT_SIGNATURE}|${String(sourceName || '').trim().toLowerCase()}|${String(sourceUrl || '').trim()}|${String(preferredLanguage || '').trim().toLowerCase()}`;
 }
 
+// Explicit instruction so the model writes in the reader's language even when the
+// headlines are in another language (a bare "zh-CN" was often ignored).
+function outputLanguageInstruction(preferredLanguage) {
+  const lang = normalizePreferredLanguage(preferredLanguage).toLowerCase();
+  if (lang.startsWith('zh')) {
+    return 'Write ALL titles, bullets and summaries in Simplified Chinese (简体中文), translating from the source language. Keep source names and the field labels (Title, Sources, Latest) as given.';
+  }
+  if (lang.startsWith('en')) {
+    return 'Write ALL titles, bullets and summaries in English, translating from the source language. Keep source names and the field labels (Title, Sources, Latest) as given.';
+  }
+  return lang
+    ? `Write ALL titles, bullets and summaries in the language "${lang}". Keep field labels (Title, Sources, Latest) in English.`
+    : 'Write in the language of the majority of the headlines.';
+}
+
 function normalizePreferredLanguage(preferredLanguage) {
   const normalized = String(preferredLanguage || '').trim();
   if (!normalized) return '';
@@ -983,7 +998,7 @@ async function categorizeSourceSummaries({ sourceSummaries, preferredLanguage, w
     .join('\n\n');
 
   const userPrompt = `
-Preferred output language: ${targetLanguage || 'same as user language'}
+Output language: ${outputLanguageInstruction(targetLanguage)}
 Workflow generated at: ${workflowGeneratedAt}
 
 You are given the latest headlines from each source (with publish times when known). Cluster and prioritize the shared stories.
@@ -1000,7 +1015,7 @@ Requirements:
    Use 2-3 concise bullets per item.
 4) Mention meaningful disagreement where present.
 5) Keep high-signal topics only; skip ads, promos, sports scores and celebrity trivia unless widely covered.
-6) If preferred language is provided, output in that language.
+6) ${outputLanguageInstruction(targetLanguage)}
 7) Do not mention underlying model, vendor, or provider.
 8) Only use facts present in the headlines; do not invent details.
 9) Take "Latest" only from the "Source Date" values given; never guess a time.
@@ -1010,7 +1025,7 @@ ${payload}
 `.trim();
 
   const responseJson = await postResponsesApi(
-    'You are a senior news editor. Cluster overlapping stories and rank by cross-source mention count.',
+    `You are a senior news editor. Cluster overlapping stories and rank by cross-source mention count. ${outputLanguageInstruction(targetLanguage)}`,
     userPrompt
   );
 
@@ -1232,7 +1247,7 @@ async function summarizeSourceHeadlines({ name, url, headlines, preferredLanguag
   const userPrompt = `
 Source name: ${name}
 Source URL: ${url}
-Preferred output language: ${targetLanguage || 'same as the headlines'}
+Output language: ${outputLanguageInstruction(targetLanguage)}
 
 Latest headlines from this source (with publish time when known):
 ${headlineText}
@@ -1243,11 +1258,11 @@ Task:
 3) Start each bullet with "[Source Date: YYYY-MM-DD HH:mm UTC]" using the time given for that headline, or "[Source Date: Unknown]".
 4) Only use facts present in the headlines; do not invent details.
 5) Do not mention underlying model, vendor, or provider.
-6) If preferred language is provided, output in that language.
+6) ${outputLanguageInstruction(targetLanguage)}
 `.trim();
 
   const responseJson = await postResponsesApi(
-    'You are a precise news summarizer. Summarize only what is supported by the provided headlines. Avoid speculation.',
+    `You are a precise news summarizer. Summarize only what is supported by the provided headlines. Avoid speculation. ${outputLanguageInstruction(targetLanguage)}`,
     userPrompt,
     { timeoutMs: 30 * 1000 }
   );

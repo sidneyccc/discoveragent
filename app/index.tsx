@@ -4,6 +4,7 @@ import { FaMicrophone, FaStop, FaTv, FaRegCompass } from 'react-icons/fa';
 import { SiCnn, SiNeteasecloudmusic, SiReddit, SiSinaweibo, SiYcombinator } from 'react-icons/si';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAppLanguage } from '../lib/language-context';
+import TopTabs from '../components/TopTabs';
 
 function renderInlineBold(line: string) {
   const parts = line.split(/(\*\*[^*]+\*\*)/g);
@@ -1219,35 +1220,31 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
         <Animated.View style={[styles.backgroundBubble, styles.backgroundBubbleFive, bubbleThreeStyle]} />
         <Animated.View style={[styles.backgroundBubble, styles.backgroundBubbleSix, bubbleOneStyle]} />
 
-        <View style={styles.heroBlock}>
-          <Text style={styles.title}>{isZh ? '可信新闻' : 'Credible Search'}</Text>
-          <Text style={styles.subtitle}>
-            {isZh ? '浏览排序新闻，点击任一卡片获取 AI 深度解读。' : 'Browse ranked news and tap any card for deeper AI context.'}
-          </Text>
-        </View>
-
+        <TopTabs />
 
         <View style={styles.rankClusterTopWrap}>
-          <View style={styles.bulkActionWrap}>
-            <TouchableOpacity
-              style={[styles.bulkActionButton, isAllSourcesLoading ? styles.bulkActionButtonDisabled : null]}
-              onPress={() => handleSummarizeAllSources(true)}
-              disabled={isAllSourcesLoading}
-            >
-              <View style={styles.bulkActionButtonRow}>
-                <FaRegCompass size={14} color={isAllSourcesLoading ? '#94a3b8' : '#0f766e'} />
-                <Text
-                  style={[
-                    styles.bulkActionButtonText,
-                    isAllSourcesLoading ? styles.bulkActionButtonTextDisabled : null,
-                  ]}
-                >
-                  {isAllSourcesLoading
-                    ? (isZh ? '正在刷新最新新闻亮点...' : 'Refreshing Latest Source Highlights...')
-                    : (isZh ? '发现最新新闻亮点' : 'Discover Latest Highlights')}
+          <View style={styles.clusterSectionHeader}>
+            <Text style={styles.clusterSectionTitle}>{isZh ? '排序新闻' : 'Ranked News'}</Text>
+            <View style={styles.clusterHeaderRight}>
+              {workflowGeneratedAt && !Number.isNaN(new Date(workflowGeneratedAt).getTime()) ? (
+                <Text style={styles.clusterSectionUpdated}>
+                  {isZh ? '更新于 ' : 'Updated '}
+                  {formatRelativeTime(new Date(workflowGeneratedAt), isZh)}
                 </Text>
-              </View>
-            </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={isZh ? '刷新新闻' : 'Refresh news'}
+                style={[styles.refreshPill, isAllSourcesLoading ? styles.bulkActionButtonDisabled : null]}
+                onPress={() => handleSummarizeAllSources(true)}
+                disabled={isAllSourcesLoading}
+              >
+                <FaRegCompass size={12} color={isAllSourcesLoading ? '#94a3b8' : '#0f766e'} />
+                <Text style={[styles.refreshPillText, isAllSourcesLoading ? styles.bulkActionButtonTextDisabled : null]}>
+                  {isAllSourcesLoading ? (isZh ? '刷新中' : 'Refreshing') : (isZh ? '刷新' : 'Refresh')}
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           {isAllSourcesLoading ? (
@@ -1277,15 +1274,6 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
 
           {rankedClusterCards.length > 0 ? (
             <View style={styles.clusterSectionWrap}>
-              <View style={styles.clusterSectionHeader}>
-                <Text style={styles.clusterSectionTitle}>{isZh ? '排序新闻' : 'Ranked News'}</Text>
-                {workflowGeneratedAt && !Number.isNaN(new Date(workflowGeneratedAt).getTime()) ? (
-                  <Text style={styles.clusterSectionUpdated}>
-                    {isZh ? '更新于 ' : 'Updated '}
-                    {formatRelativeTime(new Date(workflowGeneratedAt), isZh)}
-                  </Text>
-                ) : null}
-              </View>
               {isMobileClusterLayout ? (
                 <View style={styles.clusterCardsColumn}>
                   {rankedClusterCards.map((clusterText, idx) => renderNewsCard(clusterText, idx, true))}
@@ -1830,9 +1818,30 @@ const styles = StyleSheet.create({
   },
   clusterSectionHeader: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+  },
+  clusterHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  refreshPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#99f6e4',
+    backgroundColor: '#f0fdfa',
+  },
+  refreshPillText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f766e',
   },
   clusterSectionUpdated: {
     fontSize: 12,

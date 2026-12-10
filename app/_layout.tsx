@@ -13,7 +13,7 @@ function RootLayoutInner() {
   const { language, setLanguage } = useAppLanguage();
   const isZh = language === 'zh';
 
-  const navigateTo = (route: '/' | '/transcript' | '/dashboard') => {
+  const navigateTo = (route: '/' | '/dashboard') => {
     setMenuOpen(false);
     if (route === pathname) return;
     router.push(route);
@@ -65,6 +65,13 @@ function RootLayoutInner() {
         <Stack.Screen
           name="index"
           options={{
+            animation: 'none',
+          }}
+        />
+        <Stack.Screen
+          name="entertainment"
+          options={{
+            animation: 'none',
           }}
         />
         <Stack.Screen
@@ -90,18 +97,6 @@ function RootLayoutInner() {
                 <Text style={styles.menuItemText}>
                   {isZh ? '语言: 中文 (切换到 English)' : 'Language: English (Switch to 中文)'}
                 </Text>
-              </Pressable>
-              <Pressable
-                style={[styles.menuItem, pathname === '/' ? styles.menuItemActive : null]}
-                onPress={() => navigateTo('/')}
-              >
-                <Text style={styles.menuItemText}>{isZh ? '可信新闻' : 'Credible Search'}</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.menuItem, pathname === '/transcript' ? styles.menuItemActive : null]}
-                onPress={() => navigateTo('/transcript')}
-              >
-                <Text style={styles.menuItemText}>{isZh ? '转录' : 'Transcript'}</Text>
               </Pressable>
               <Pressable
                 style={[styles.menuItem, pathname === '/dashboard' ? styles.menuItemActive : null]}
