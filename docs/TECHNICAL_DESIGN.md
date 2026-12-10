@@ -110,7 +110,7 @@ Known limits:
 ## 8. Environment Configuration
 Core:
 - `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TRANSCRIBE_MODEL`
-- `CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`), `CLAUDE_MODEL` (default `claude-opus-5-5`), `CLAUDE_REASONING_EFFORT` (default `low`)
+- `CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`), `CLAUDE_MODEL` (default `claude-haiku-5-5`, the cheapest), `CLAUDE_REASONING_EFFORT` (default `low`)
 - `AI_PROVIDER`: `claude` (default: Claude first, OpenAI on any failure), `openai` (the reverse) or `rotate` (alternate per call). Voice transcription always uses OpenAI. `/api/metrics` reports the order and per-provider success counts under `ai`; each news refresh reports `meta.aiProviders`.
 
 Redis cache (optional):

@@ -1045,7 +1045,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
     } else {
       setIsAllSourcesLoading(true);
     }
-    setAllSourcesError('');
+    if (!background) setAllSourcesError('');
     if (!background && forceRefresh) {
       setAllSourceSummaries([]);
       setClusteredSourcesResult('');
@@ -1133,6 +1133,8 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       return data;
     } catch (error) {
       if (workflowRequestSeqRef.current !== requestSeq) return null;
+      // A failed background refresh is silent: the last digest stays on screen.
+      if (background) return null;
       if (error instanceof Error && error.name === 'AbortError') {
         setAllSourcesError(
           isZh
@@ -1312,15 +1314,6 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
                     ? `已加载 ${streamProgress.ready}/${streamProgress.total} 个来源，正在生成摘要与排序...`
                     : `${streamProgress.ready}/${streamProgress.total} sources loaded — summarizing and ranking...`)
                   : (isZh ? '正在抓取各来源头条并聚合排序...' : 'Fetching headlines from each source and ranking the top stories...')}
-              </Text>
-            </View>
-          ) : null}
-
-          {isBackgroundRefreshing && !isAllSourcesLoading ? (
-            <View style={styles.bulkLoadingWrap}>
-              <ActivityIndicator size="small" color="#2563eb" />
-              <Text style={styles.bulkLoadingText}>
-                {isZh ? '正在后台更新新闻（显示的是上次结果）...' : 'Updating in the background (showing the last digest)...'}
               </Text>
             </View>
           ) : null}

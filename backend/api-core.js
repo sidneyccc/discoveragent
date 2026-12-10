@@ -6,7 +6,7 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
 // Claude (Anthropic). The Vercel variable is named CLAUDE_API_KEY; ANTHROPIC_API_KEY also works.
 const CLAUDE_API_KEY = process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY;
-const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-haiku-5-5';
 const CLAUDE_EFFORT = process.env.CLAUDE_REASONING_EFFORT || 'low';
 // AI_PROVIDER: "claude" | "openai" (that one first, the other as fallback) or "rotate"
 // (alternate between them per call). Default: Claude first when its key is set.
@@ -771,8 +771,9 @@ async function postClaudeMessages(systemPrompt, userPrompt, { timeoutMs = AI_REQ
         system: systemPrompt,
         messages: [{ role: 'user', content: userPrompt }],
         output_config: { effort: CLAUDE_EFFORT },
-        betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
+        // Server-side refusal fallback exists for the larger models only; Haiku refusals
+        // fall back to OpenAI below.
+        ...(/haiku/.test(CLAUDE_MODEL) ? {} : { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }),
       },
       { timeout: timeoutMs }
     );
