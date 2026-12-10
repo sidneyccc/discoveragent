@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="75%">
+      <stop offset="0" stop-color="#ff8a1f"/>
+      <stop offset="0.38" stop-color="#e2361d"/>
+      <stop offset="0.75" stop-color="#5b0f2e"/>
+      <stop offset="1" stop-color="#1a0b2a"/>
+    </radialGradient>
+    <linearGradient id="slash" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#7fe8ff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#e9fbff"/>
+      <stop offset="1" stop-color="#7fe8ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="letter" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffe7c2"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <!-- screentone dots -->
+  <defs><pattern id="tone" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><circle cx="7" cy="7" r="5" fill="#000"/></pattern>
+    <linearGradient id="toneFade" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0.55"/><stop offset="0.45" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <mask id="toneMask"><rect width="1024" height="1024" fill="url(#toneFade)"/></mask></defs>
+  <rect width="1024" height="1024" fill="url(#tone)" mask="url(#toneMask)" opacity="0.6"/>
+  <!-- manga speed lines -->
+  <g stroke="#fff3d6" stroke-linecap="round" opacity="0.16">
+    <g id="rays">
+      <line x1="512" y1="440" x2="512" y2="-200" stroke-width="10"/>
+      <line x1="512" y1="440" x2="900" y2="-120" stroke-width="6"/>
+      <line x1="512" y1="440" x2="1250" y2="180" stroke-width="12"/>
+      <line x1="512" y1="440" x2="1250" y2="620" stroke-width="7"/>
+      <line x1="512" y1="440" x2="1050" y2="1200" stroke-width="10"/>
+      <line x1="512" y1="440" x2="600" y2="1300" stroke-width="6"/>
+      <line x1="512" y1="440" x2="80" y2="1250" stroke-width="12"/>
+      <line x1="512" y1="440" x2="-250" y2="800" stroke-width="7"/>
+      <line x1="512" y1="440" x2="-250" y2="300" stroke-width="10"/>
+      <line x1="512" y1="440" x2="40" y2="-220" stroke-width="6"/>
+    </g>
+    <use href="#rays" transform="rotate(18 512 440)"/>
+  </g>
+  <!-- bold brush "S" -->
+  <g transform="translate(520 515) skewX(-14) rotate(-6) scale(1.02)">
+    <path d="M150 -235 C 60 -300 -150 -300 -205 -175 C -255 -60 -140 -15 -10 15 C 110 45 190 85 150 175 C 105 275 -120 280 -215 200"
+          fill="none" stroke="#14061f" stroke-width="190" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M150 -235 C 60 -300 -150 -300 -205 -175 C -255 -60 -140 -15 -10 15 C 110 45 190 85 150 175 C 105 275 -120 280 -215 200"
+          fill="none" stroke="url(#letter)" stroke-width="128" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <!-- sword slash: glow + sharp blade line -->
+  <path d="M90 900 L 960 120" stroke="#7fe8ff" stroke-width="34" stroke-linecap="round" opacity="0.28"/>
+  <path d="M90 900 L 960 120 L 968 128 Z" fill="#ffffff"/>
+  <path d="M110 884 L 945 136" stroke="url(#slash)" stroke-width="9" stroke-linecap="round"/>
+  <!-- sparks -->
+  <g fill="#fff6cf">
+    <path d="M820 250 l14 40 40 14 -40 14 -14 40 -14 -40 -40 -14 40 -14z"/>
+    <path d="M215 760 l9 26 26 9 -26 9 -9 26 -9 -26 -26 -9 26 -9z" opacity="0.85"/>
+  </g>
+</svg>
