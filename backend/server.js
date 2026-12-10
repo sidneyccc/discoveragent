@@ -15,6 +15,8 @@ const {
   getClientIpFromReq,
 } = require('./api-core');
 
+const sourceWorkflowRoute = require('../api/source-workflow');
+
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 3001);
 const SOURCE_REFRESH_ENABLED = String(process.env.SOURCE_REFRESH_ENABLED || 'true').trim().toLowerCase() !== 'false';
@@ -264,24 +266,25 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/api/source-workflow') {
-    handleApiRequest(
-      req,
-      res,
-      '/api/source-workflow',
-      (body) =>
-      getSourceWorkflow({
-        sources: body.sources,
-        preferredLanguage: body.preferredLanguage,
-        forceRefresh: Boolean(body.forceRefresh),
-        maxAgeMs: body.maxAgeMs,
-        allowStale: Boolean(body.allowStale),
-        visit: Boolean(body.visit),
-      }),
-      (payload) => ({
-        cacheHit: Boolean(payload?.cache?.hit),
-        cacheBackend: typeof payload?.cache?.backend === 'string' ? payload.cache.backend : '',
-      })
-    );
+    // Reuse the deployed route (including its streaming mode) with a tiny Vercel-style shim.
+    (async () => {
+      try {
+        req.body = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON body.' });
+        return;
+      }
+      res.status = (code) => {
+        res.statusCode = code;
+        return res;
+      };
+      res.json = (payload) => {
+        if (!res.getHeader('Content-Type')) res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(payload));
+        return res;
+      };
+      await sourceWorkflowRoute(req, res);
+    })();
     return;
   }
 

@@ -20,9 +20,24 @@ module.exports = async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed.' });
   }
 
+  const wantsStream = Boolean(req.body?.stream);
+  let streamStarted = false;
   try {
     const ip = getClientIpFromReq(req);
     enforceRateLimit(ip);
+
+    // Streaming mode: send newline-delimited JSON progress events while the refresh runs
+    // ({type:'source'|'clustered'}), then a final {type:'result', data}.
+    const writeEvent = (event) => {
+      if (!streamStarted) {
+        streamStarted = true;
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('X-Accel-Buffering', 'no');
+      }
+      res.write(`${JSON.stringify(event)}\n`);
+    };
 
     const result = await getSourceWorkflow({
       sources: req.body?.sources,
@@ -31,6 +46,7 @@ module.exports = async function handler(req, res) {
       maxAgeMs: req.body?.maxAgeMs,
       allowStale: Boolean(req.body?.allowStale),
       visit: Boolean(req.body?.visit),
+      onEvent: wantsStream ? writeEvent : null,
     });
 
     recordApiUsage({
@@ -41,8 +57,19 @@ module.exports = async function handler(req, res) {
       cacheHit: Boolean(result?.cache?.hit),
       cacheBackend: typeof result?.cache?.backend === 'string' ? result.cache.backend : '',
     });
+    if (wantsStream) {
+      writeEvent({ type: 'result', data: result });
+      return res.end();
+    }
     return res.status(200).json(result);
   } catch (error) {
+    if (streamStarted) {
+      const message = error instanceof ApiError ? error.message : 'Unexpected source workflow server error.';
+      console.error('Source workflow failed mid-stream:', error);
+      recordApiUsage({ endpoint, method: req.method, statusCode: 500, durationMs: Date.now() - startTs });
+      res.write(`${JSON.stringify({ type: 'error', error: message })}\n`);
+      return res.end();
+    }
     if (error instanceof ApiError) {
       recordApiUsage({ endpoint, method: req.method, statusCode: error.statusCode, durationMs: Date.now() - startTs });
       if (error.statusCode === 429 && error.details) {

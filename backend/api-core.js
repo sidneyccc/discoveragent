@@ -645,21 +645,36 @@ async function fetchPageText(url) {
   }
 }
 
-async function postResponsesApi(systemPrompt, userPrompt) {
-  const apiRes = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: OPENAI_MODEL,
-      input: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
+const AI_REQUEST_TIMEOUT_MS = 45 * 1000;
+
+async function postResponsesApi(systemPrompt, userPrompt, { timeoutMs = AI_REQUEST_TIMEOUT_MS } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let apiRes;
+  try {
+    apiRes = await fetch('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${OPENAI_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        input: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new ApiError(504, 'AI service timed out.');
+    }
+    throw new ApiError(502, 'AI service request failed.');
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!apiRes.ok) {
     const details = await apiRes.text();
@@ -976,19 +991,19 @@ You are given the latest headlines from each source (with publish times when kno
 Requirements:
 1) Output a numbered list ("1. Title: ...") ranked by coverage breadth (most sources mentioning first).
 2) Cap to 12 items maximum.
-3) For each item include this exact field order:
-   - Title: <short headline>
-   - Sources: <comma-separated source names>
-   - Source count: <N>
-   - Source Dates: <source name=YYYY-MM-DD HH:mm TZ or Unknown; source name=...>
-   - Generated At: ${workflowGeneratedAt}
-   - 2-3 concise bullet points
+3) For each item use exactly this shape (keep the English field names even when writing in another language):
+   1. Title: <short headline>
+      Sources: <comma-separated source names>
+      Latest: <most recent "Source Date" among those sources, as YYYY-MM-DD HH:mm UTC, or Unknown>
+      - <bullet>
+      - <bullet>
+   Use 2-3 concise bullets per item.
 4) Mention meaningful disagreement where present.
 5) Keep high-signal topics only; skip ads, promos, sports scores and celebrity trivia unless widely covered.
 6) If preferred language is provided, output in that language.
 7) Do not mention underlying model, vendor, or provider.
 8) Only use facts present in the headlines; do not invent details.
-9) Use the "Source Date" values given; write "Unknown" when none is given.
+9) Take "Latest" only from the "Source Date" values given; never guess a time.
 
 Headlines by source:
 ${payload}
@@ -1199,7 +1214,54 @@ async function getVisits(preferredLanguage, now = Date.now()) {
   return memoryVisits.get(lang) || [];
 }
 
-async function runSourceWorkflow({ sources, preferredLanguage }) {
+const headlineSummaryCache = new Map();
+const HEADLINE_SUMMARY_CACHE_MAX = 200;
+
+// AI summary of one source, written from its headline list (small input, fast).
+// Cached by the headlines themselves: if a source has not changed, no new AI call.
+async function summarizeSourceHeadlines({ name, url, headlines, preferredLanguage }) {
+  const targetLanguage = normalizePreferredLanguage(preferredLanguage);
+  const headlineText = headlinesToSummary(headlines);
+  const cacheKey = crypto
+    .createHash('sha256')
+    .update(`${PROMPT_SIGNATURE}|${targetLanguage}|${name}|${headlineText}`)
+    .digest('hex');
+  const cached = headlineSummaryCache.get(cacheKey);
+  if (cached) return { summary: cached, aiCall: false };
+
+  const userPrompt = `
+Source name: ${name}
+Source URL: ${url}
+Preferred output language: ${targetLanguage || 'same as the headlines'}
+
+Latest headlines from this source (with publish time when known):
+${headlineText}
+
+Task:
+1) Summarize the most important things this source is reporting right now in 4-6 concise bullets.
+2) Prioritize concrete, high-signal items (major events, announcements, policy changes, market-moving updates).
+3) Start each bullet with "[Source Date: YYYY-MM-DD HH:mm UTC]" using the time given for that headline, or "[Source Date: Unknown]".
+4) Only use facts present in the headlines; do not invent details.
+5) Do not mention underlying model, vendor, or provider.
+6) If preferred language is provided, output in that language.
+`.trim();
+
+  const responseJson = await postResponsesApi(
+    'You are a precise news summarizer. Summarize only what is supported by the provided headlines. Avoid speculation.',
+    userPrompt,
+    { timeoutMs: 30 * 1000 }
+  );
+  const summary = extractAnswer(responseJson) || '';
+  if (summary) {
+    if (headlineSummaryCache.size >= HEADLINE_SUMMARY_CACHE_MAX) {
+      headlineSummaryCache.delete(headlineSummaryCache.keys().next().value);
+    }
+    headlineSummaryCache.set(cacheKey, summary);
+  }
+  return { summary, aiCall: true };
+}
+
+async function runSourceWorkflow({ sources, preferredLanguage, emit = () => {} }) {
   const startedAt = Date.now();
   const workflowGeneratedAt = new Date().toISOString();
   const sourceList = (Array.isArray(sources) ? sources : [])
@@ -1210,42 +1272,71 @@ async function runSourceWorkflow({ sources, preferredLanguage }) {
   }
 
   try {
-    // Step 1: fetch headlines for every source in parallel. No AI calls here.
-    const fetched = await Promise.all(
-      sourceList.map((source) =>
-        fetchSourceHeadlines({ name: String(source.name).trim(), url: String(source.url).trim() })
-      )
-    );
+    const toEntry = (fetchedSource, ai) => ({
+      name: fetchedSource.name,
+      url: fetchedSource.url,
+      // AI summary when available; the plain headline list until then, or if the AI call failed.
+      summary: ai?.summary || (fetchedSource.headlines.length ? headlinesToSummary(fetchedSource.headlines) : ''),
+      summaryType: ai?.summary ? 'ai' : 'headlines',
+      error: fetchedSource.error,
+      isDisplayable: !fetchedSource.error && fetchedSource.headlines.length > 0,
+      unusableReason: fetchedSource.unusableReason,
+      method: fetchedSource.method,
+      headlineCount: fetchedSource.headlines.length,
+    });
 
-    const sourceSummaries = fetched.map((entry) => ({
-      name: entry.name,
-      url: entry.url,
-      summary: entry.headlines.length ? headlinesToSummary(entry.headlines) : '',
-      error: entry.error,
-      isDisplayable: !entry.error && entry.headlines.length > 0,
-      unusableReason: entry.unusableReason,
-      method: entry.method,
-      headlineCount: entry.headlines.length,
-    }));
+    // Each source runs its own pipeline: fetch headlines (no AI) -> AI summary.
+    // Progress is emitted as soon as each step finishes, so the page can fill in gradually.
+    const perSourceTasks = sourceList.map((source, index) => {
+      const fetchedPromise = fetchSourceHeadlines({
+        name: String(source.name).trim(),
+        url: String(source.url).trim(),
+      }).then((fetchedSource) => {
+        emit({ type: 'source', index, source: toEntry(fetchedSource, null) });
+        return fetchedSource;
+      });
+      const summaryPromise = fetchedPromise.then(async (fetchedSource) => {
+        if (fetchedSource.error || !fetchedSource.headlines.length) return null;
+        const ai = await summarizeSourceHeadlines({ ...fetchedSource, preferredLanguage }).catch((error) => ({
+          summary: '',
+          aiCall: true,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+        if (ai.summary) emit({ type: 'source', index, source: toEntry(fetchedSource, ai) });
+        return ai;
+      });
+      return { fetchedPromise, summaryPromise };
+    });
 
+    // Ranking starts once every source's headlines are in (doesn't wait for the summaries).
+    const fetched = await Promise.all(perSourceTasks.map((task) => task.fetchedPromise));
     const usable = fetched.filter((entry) => !entry.error && entry.headlines.length);
+    const clusteringPromise = (usable.length
+      ? categorizeSourceSummaries({
+          sourceSummaries: usable.map((entry) => ({
+            name: entry.name,
+            url: entry.url,
+            summary: headlinesToSummary(entry.headlines),
+          })),
+          preferredLanguage,
+          workflowGeneratedAt,
+        })
+      : Promise.resolve({ clustered: '' })
+    ).then((res) => {
+      emit({ type: 'clustered', clustered: res.clustered || '', generatedAt: workflowGeneratedAt });
+      return res;
+    });
+
+    const [perSource, clusteredRes] = await Promise.all([
+      Promise.all(perSourceTasks.map((task) => task.summaryPromise)),
+      clusteringPromise,
+    ]);
+    const clustered = clusteredRes.clustered || '';
+    const sourceSummaries = fetched.map((entry, idx) => toEntry(entry, perSource[idx]));
+
     const failedCount = sourceSummaries.filter((s) => s.error).length;
     const hiddenCount = sourceSummaries.filter((s) => !s.error && s.isDisplayable === false).length;
-
-    // Step 2: one AI call clusters and ranks all headlines.
-    let clustered = '';
-    if (usable.length) {
-      const clusteredRes = await categorizeSourceSummaries({
-        sourceSummaries: usable.map((entry) => ({
-          name: entry.name,
-          url: entry.url,
-          summary: headlinesToSummary(entry.headlines),
-        })),
-        preferredLanguage,
-        workflowGeneratedAt,
-      });
-      clustered = clusteredRes.clustered || '';
-    }
+    const aiCalls = perSource.filter((r) => r && r.aiCall).length + (usable.length ? 1 : 0);
 
     const result = {
       sourceSummaries,
@@ -1256,7 +1347,7 @@ async function runSourceWorkflow({ sources, preferredLanguage }) {
         failedCount,
         hiddenCount,
         usableCount: usable.length,
-        aiCalls: usable.length ? 1 : 0,
+        aiCalls,
         durationMs: Date.now() - startedAt,
       },
       generatedAt: workflowGeneratedAt,
@@ -1310,6 +1401,7 @@ async function getSourceWorkflow({
   maxAgeMs,
   allowStale = false,
   visit = false,
+  onEvent = null,
 }) {
   const key = getSourceWorkflowCacheKey({ sources, preferredLanguage });
   const effectiveMaxAgeMs = clampMaxAgeMs(maxAgeMs);
@@ -1339,7 +1431,19 @@ async function getSourceWorkflow({
   }
 
   if (!sourceWorkflowInFlight.has(key)) {
-    const promise = runSourceWorkflow({ sources, preferredLanguage })
+    // Progress events are kept so a second viewer joining mid-refresh sees earlier ones too.
+    const run = { events: [], listeners: new Set(), promise: null };
+    const emit = (event) => {
+      run.events.push(event);
+      for (const listener of run.listeners) {
+        try {
+          listener(event);
+        } catch {
+          // A broken listener (e.g. closed connection) must not stop the refresh.
+        }
+      }
+    };
+    run.promise = runSourceWorkflow({ sources, preferredLanguage, emit })
       .then(async (value) => {
         sourceWorkflowCache.set(key, { ts: Date.now(), value });
         await setWorkflowInRedis(key, value);
@@ -1348,10 +1452,20 @@ async function getSourceWorkflow({
       .finally(() => {
         sourceWorkflowInFlight.delete(key);
       });
-    sourceWorkflowInFlight.set(key, promise);
+    sourceWorkflowInFlight.set(key, run);
   }
 
-  const value = await sourceWorkflowInFlight.get(key);
+  const run = sourceWorkflowInFlight.get(key);
+  if (onEvent) {
+    run.events.forEach((event) => onEvent(event));
+    run.listeners.add(onEvent);
+  }
+  let value;
+  try {
+    value = await run.promise;
+  } finally {
+    if (onEvent) run.listeners.delete(onEvent);
+  }
   return {
     ...value,
     cache: {

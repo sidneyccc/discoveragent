@@ -38,7 +38,8 @@ Users who need credible, cross-source perspective synthesis spend too much time 
 ## Key Product Behavior (Current Implementation)
 - News refresh follows usage: every 12h when the app is used often, every 24h otherwise, and paused
   when the app has not been opened for a day (the next visit shows the last digest, then refreshes it).
-- Each refresh reads source headlines from feeds/homepages without AI and makes a single AI call to rank them.
+- Each refresh reads source headlines from feeds/homepages without AI, then in parallel makes one AI summary per
+  source (reused when that source's headlines are unchanged) and one AI call to cluster and rank the stories.
 - News-card details are generated only when a card is tapped.
 - Trusted source prioritization is applied in categorization prompts.
 - Rate limiting is enforced at 10 requests/minute/IP.

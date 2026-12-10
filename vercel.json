@@ -18,6 +18,9 @@
   "functions": {
     "api/cron-source-refresh.js": {
       "maxDuration": 300
+    },
+    "api/source-workflow.js": {
+      "maxDuration": 60
     }
   }
 }

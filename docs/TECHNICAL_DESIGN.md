@@ -40,8 +40,9 @@ Business logic is centralized in `/backend/api-core.js` to keep behavior aligned
 3. On rebuild, `runSourceWorkflow()`:
 - fetches headlines for every source in parallel via `backend/news-sources.js` (feeds first, homepage headline extraction as fallback; no AI)
 - hides sources with fewer than 3 headlines (login/captcha pages)
-- makes one AI call (`categorizeSourceSummaries`) to cluster and rank up to 12 stories
-4. Response returns `sourceSummaries` (headline lists, with `method` = feed/homepage), `clustered`, `meta` (including `aiCalls`), `cache`.
+- in parallel: one AI summary per usable source (`summarizeSourceHeadlines`, cached by headline content, falls back to the headline list on failure) and one AI call (`categorizeSourceSummaries`) to cluster and rank up to 12 stories
+- AI requests time out (30s per-source, 45s otherwise); `api/source-workflow.js` has `maxDuration` 60s
+4. Response returns `sourceSummaries` (AI summary or headline list per source, with `summaryType` = ai/headlines and `method` = feed/homepage), `clustered`, `meta` (including `aiCalls`), `cache`.
 
 ### C) Voice transcription fallback flow
 1. Browser speech recognition used if available.

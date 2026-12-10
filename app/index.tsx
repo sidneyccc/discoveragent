@@ -101,6 +101,77 @@ function splitRankedClusters(text: string) {
   return [normalized];
 }
 
+type ParsedNewsCard = { title: string; sources: string[]; latest: Date | null; latestRaw: string; bullets: string[] };
+
+// Turns "2026-12-10 14:59 UTC" style stamps into a Date (only when the zone is UTC/GMT/Z).
+function parseStamp(raw: string): Date | null {
+  const match = String(raw || '').match(/(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})?\s*(UTC|GMT|Z)?/i);
+  if (!match) return null;
+  if (!match[3]) return null;
+  const date = new Date(`${match[1]}T${match[2]}:00Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatRelativeTime(date: Date, isZh: boolean, now = Date.now()) {
+  const minutes = Math.max(0, Math.round((now - date.getTime()) / 60000));
+  if (minutes < 60) return isZh ? `${Math.max(1, minutes)} 分钟前` : `${Math.max(1, minutes)}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return isZh ? `${hours} 小时前` : `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  return isZh ? `${days} 天前` : `${days}d ago`;
+}
+
+// Parses one ranked-news block ("1. Title: ...", "Sources: ...", "Latest: ...", bullets) into fields.
+// Also accepts the older format with "Source count", "Source Dates" and "Generated At" lines.
+function parseNewsCard(text: string): ParsedNewsCard {
+  const card: ParsedNewsCard = { title: '', sources: [], latest: null, latestRaw: '', bullets: [] };
+  const stampCandidates: string[] = [];
+  String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .forEach((rawLine) => {
+      const line = rawLine.trim().replace(/^\d+[.)]\s+/, '').replace(/^#{1,4}\s+/, '').replace(/\*\*/g, '');
+      if (!line) return;
+      const field = line.match(/^-?\s*(Title|标题|Sources|来源|Source count|来源数量|Source Dates|来源日期|来源时间|Latest|最新|最新时间|Generated At|生成时间)\s*[:：]\s*(.*)$/i);
+      if (field) {
+        const key = field[1].toLowerCase();
+        const value = field[2].trim();
+        if (key === 'title' || key === '标题') card.title = value;
+        else if (key === 'sources' || key === '来源') card.sources = value.split(/[,，、]/).map((v) => v.trim()).filter(Boolean);
+        else if (key === 'latest' || key === '最新' || key === '最新时间') stampCandidates.unshift(value);
+        else if (key.includes('date') || key.includes('日期') || key === '来源时间') stampCandidates.push(...value.split(/[;；]/));
+        return;
+      }
+      const bullet = line.match(/^[-*•]\s+(.*)$/);
+      if (bullet) card.bullets.push(bullet[1].trim());
+      else if (!card.title) card.title = line;
+      else card.bullets.push(line);
+    });
+  for (const candidate of stampCandidates) {
+    const date = parseStamp(candidate);
+    if (date && (!card.latest || date > card.latest)) card.latest = date;
+    if (!card.latestRaw && /\d{4}-\d{2}-\d{2}/.test(candidate)) card.latestRaw = candidate.replace(/^[^=]*=/, '').trim();
+  }
+  return card;
+}
+
+// "- [Source Date: 2026-12-10 14:59 UTC] Headline" -> "- Headline · 3h ago"
+function tidySourceSummary(summary: string, isZh: boolean) {
+  return String(summary || '')
+    .split('\n')
+    .map((line) =>
+      line.replace(/\[(?:Source Date|来源日期|来源时间)\s*[:：]\s*([^\]]*)\]\s*/i, (_m, stamp: string) => {
+        const date = parseStamp(stamp);
+        return date ? `\u0000${formatRelativeTime(date, isZh)}\u0000` : '';
+      })
+    )
+    .map((line) => {
+      const parts = line.split('\u0000');
+      return parts.length === 3 ? `${parts[0]}${parts[2]} · ${parts[1]}` : line;
+    })
+    .join('\n');
+}
+
 function formatGeneratedTimestamp(value: string, locale: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
@@ -152,6 +223,47 @@ function getUsageMaxAgeMs(visits: number[], now = Date.now()) {
   const visits24h = recent.filter((ts) => now - ts <= DAY_MS).length;
   const activeDays = new Set(recent.map((ts) => Math.floor((now - ts) / DAY_MS))).size;
   return activeDays >= 3 || visits24h >= 3 ? 12 * HOUR_MS : 24 * HOUR_MS;
+}
+
+// Reads a newline-delimited JSON stream from /api/source-workflow, calling onEvent for each
+// progress event, and resolves with the final result. Aborts if nothing arrives for idleMs.
+async function readWorkflowStream(res: Response, onEvent: (event: any) => void, idleMs = 60000) {
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: any = null;
+  const readWithIdleTimeout = () =>
+    Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(Object.assign(new Error('stream idle'), { name: 'AbortError' })), idleMs)
+      ),
+    ]);
+  const handleLine = (line: string) => {
+    if (!line.trim()) return;
+    const event = JSON.parse(line);
+    if (event.type === 'result') result = event.data;
+    else if (event.type === 'error') throw new Error(event.error || 'Refresh failed.');
+    else onEvent(event);
+  };
+  try {
+    while (true) {
+      const { value, done } = await readWithIdleTimeout();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        handleLine(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+      }
+    }
+    handleLine(buffer);
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  if (!result) throw new Error('Refresh ended before finishing.');
+  return result;
 }
 
 function recordLocalVisit(now = Date.now()): number[] {
@@ -209,6 +321,7 @@ export default function HomeScreen() {
   const [categorizeError, setCategorizeError] = useState('');
   const [isAllSourcesLoading, setIsAllSourcesLoading] = useState(false);
   const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
+  const [streamProgress, setStreamProgress] = useState<{ ready: number; total: number } | null>(null);
   const [allSourcesError, setAllSourcesError] = useState('');
   const [allSourceSummaries, setAllSourceSummaries] = useState<Array<{
     name: string;
@@ -460,6 +573,12 @@ export default function HomeScreen() {
     typeof navigator !== 'undefined' &&
     /iPad|iPhone|iPod/.test(navigator.userAgent);
 
+  const canStreamWorkflow =
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    typeof (window as any).ReadableStream !== 'undefined' &&
+    typeof (window as any).TextDecoder !== 'undefined';
+
   const getWorkflowClientCacheKey = () => `discoveragent:source-workflow:${preferredLanguage}`;
 
   const readWorkflowClientCache = () => {
@@ -514,13 +633,11 @@ export default function HomeScreen() {
     const totalSources = typeof meta.totalSources === 'number' ? meta.totalSources : summaries.length;
     const hiddenCount = typeof meta.hiddenCount === 'number' ? meta.hiddenCount : 0;
     const cacheHit = typeof cacheHitOverride === 'boolean' ? cacheHitOverride : Boolean(data?.cache?.hit);
+    void cacheHit;
+    const shownCount = Math.max(0, fetchedCount - hiddenCount);
     setClusteredSourcesMeta(isZh
-      ? `已抓取 ${fetchedCount}/${totalSources} 个来源摘要。` +
-        (hiddenCount > 0 ? ` 已过滤 ${hiddenCount} 个不可用来源页面。` : '') +
-        (cacheHit ? '（来自缓存）' : '（最新刷新）')
-      : `Fetched summaries for ${fetchedCount}/${totalSources} sources.` +
-        (hiddenCount > 0 ? ` Filtered ${hiddenCount} unusable source pages.` : '') +
-        (cacheHit ? ' (served from cache)' : ' (fresh refresh)')
+      ? `${shownCount}/${totalSources} 个来源可用` + (totalSources - shownCount > 0 ? ` · ${totalSources - shownCount} 个暂不可用` : '')
+      : `${shownCount}/${totalSources} sources available` + (totalSources - shownCount > 0 ? ` · ${totalSources - shownCount} unavailable` : '')
     );
   };
 
@@ -902,6 +1019,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
               maxAgeMs,
               allowStale,
               visit,
+              stream: canStreamWorkflow,
             }),
             signal: controller.signal,
           });
@@ -921,9 +1039,36 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
         }
       }
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(typeof data?.error === 'string' ? data.error : 'Failed to fetch source workflow.');
+      const isStream = res.ok && (res.headers.get('content-type') || '').includes('ndjson') && !!res.body;
+      let data: any;
+      if (isStream) {
+        const totalSources = sources.length;
+        const readyNames = new Set<string>();
+        data = await readWorkflowStream(res, (event) => {
+          if (workflowRequestSeqRef.current !== requestSeq) return;
+          if (event.type === 'source' && event.source?.name) {
+            const incoming = event.source;
+            readyNames.add(incoming.name);
+            setAllSourceSummaries((prev) => {
+              const next = prev.filter((item) => item.name !== incoming.name);
+              next.push(incoming);
+              const order = (name: string) => sources.findIndex((source) => source.name === name);
+              return next.sort((a, b) => order(a.name) - order(b.name));
+            });
+            if (!background) {
+              setShowSourceSummaries(true);
+              setStreamProgress({ ready: readyNames.size, total: totalSources });
+            }
+          } else if (event.type === 'clustered' && typeof event.clustered === 'string') {
+            setClusteredSourcesResult(event.clustered.trim());
+            if (typeof event.generatedAt === 'string') setWorkflowGeneratedAt(event.generatedAt);
+          }
+        });
+      } else {
+        data = await res.json();
+        if (!res.ok) {
+          throw new Error(typeof data?.error === 'string' ? data.error : 'Failed to fetch source workflow.');
+        }
       }
       if (workflowRequestSeqRef.current !== requestSeq) return null;
       applyWorkflowResponse(data);
@@ -945,6 +1090,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       if (workflowRequestSeqRef.current === requestSeq) {
         setIsAllSourcesLoading(false);
         setIsBackgroundRefreshing(false);
+        setStreamProgress(null);
       }
     }
   };
@@ -973,6 +1119,48 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       // Rebuild once (single AI call) while the stale digest stays on screen.
       await handleSummarizeAllSources(false, { maxAgeMs, background: true });
     }
+  };
+
+  const renderNewsCard = (clusterText: string, idx: number, isMobile: boolean) => {
+    const card = parseNewsCard(clusterText);
+    const sourceCount = card.sources.length;
+    const metaParts = [
+      card.sources.slice(0, 3).join(' · ') + (sourceCount > 3 ? ` +${sourceCount - 3}` : ''),
+      sourceCount ? (isZh ? `${sourceCount} 个来源` : `${sourceCount} source${sourceCount === 1 ? '' : 's'}`) : '',
+      card.latest ? formatRelativeTime(card.latest, isZh) : card.latestRaw,
+    ].filter(Boolean);
+    return (
+      <TouchableOpacity
+        key={`ranked-cluster-${idx}`}
+        style={[
+          styles.clusterCard,
+          isMobile ? styles.clusterCardMobile : null,
+          selectedRankedNewsIndex === idx ? styles.clusterCardSelected : null,
+        ]}
+        onPress={() => handleLearnMoreNews(clusterText, idx)}
+      >
+        <View style={styles.newsCardHeader}>
+          <View style={[styles.newsRankBadge, idx < 3 ? styles.newsRankBadgeTop : null]}>
+            <Text style={[styles.newsRankText, idx < 3 ? styles.newsRankTextTop : null]}>{idx + 1}</Text>
+          </View>
+          <Text style={styles.newsCardTitle}>{card.title || (isZh ? '新闻' : 'News')}</Text>
+        </View>
+        {metaParts.length ? (
+          <Text style={styles.newsCardMeta} numberOfLines={1}>{metaParts.join('  ·  ')}</Text>
+        ) : null}
+        <View style={styles.newsCardBullets}>
+          {card.bullets.slice(0, 3).map((bullet, bulletIdx) => (
+            <View key={`b-${bulletIdx}`} style={styles.newsCardBulletRow}>
+              <View style={styles.newsCardBulletDot} />
+              <Text style={styles.newsCardBulletText}>{renderInlineBold(bullet)}</Text>
+            </View>
+          ))}
+        </View>
+        <View style={styles.clusterLearnMoreButton}>
+          <Text style={styles.clusterLearnMoreText}>{isZh ? '深入了解 →' : 'Learn more →'}</Text>
+        </View>
+      </TouchableOpacity>
+    );
   };
 
   const handleLearnMoreNews = async (newsItemText: string, index: number) => {
@@ -1038,13 +1226,6 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
           </Text>
         </View>
 
-        <View style={styles.card}>
-          <Text style={styles.cardText}>
-            {isZh
-              ? '点击下方任一新闻卡片，会发起新的 AI 请求并弹出详情视图。'
-              : 'Tap any ranked news card below to generate deeper context with a fresh AI request.'}
-          </Text>
-        </View>
 
         <View style={styles.rankClusterTopWrap}>
           <View style={styles.bulkActionWrap}>
@@ -1073,7 +1254,11 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
             <View style={styles.bulkLoadingWrap}>
               <ActivityIndicator size="small" color="#2563eb" />
               <Text style={styles.bulkLoadingText}>
-                {isZh ? '正在抓取各来源头条并聚合排序...' : 'Fetching headlines from each source and ranking the top stories...'}
+                {streamProgress
+                  ? (isZh
+                    ? `已加载 ${streamProgress.ready}/${streamProgress.total} 个来源，正在生成摘要与排序...`
+                    : `${streamProgress.ready}/${streamProgress.total} sources loaded — summarizing and ranking...`)
+                  : (isZh ? '正在抓取各来源头条并聚合排序...' : 'Fetching headlines from each source and ranking the top stories...')}
               </Text>
             </View>
           ) : null}
@@ -1092,30 +1277,18 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
 
           {rankedClusterCards.length > 0 ? (
             <View style={styles.clusterSectionWrap}>
-              <Text style={styles.clusterSectionTitle}>{isZh ? '排序新闻' : 'Ranked News'}</Text>
+              <View style={styles.clusterSectionHeader}>
+                <Text style={styles.clusterSectionTitle}>{isZh ? '排序新闻' : 'Ranked News'}</Text>
+                {workflowGeneratedAt && !Number.isNaN(new Date(workflowGeneratedAt).getTime()) ? (
+                  <Text style={styles.clusterSectionUpdated}>
+                    {isZh ? '更新于 ' : 'Updated '}
+                    {formatRelativeTime(new Date(workflowGeneratedAt), isZh)}
+                  </Text>
+                ) : null}
+              </View>
               {isMobileClusterLayout ? (
                 <View style={styles.clusterCardsColumn}>
-                  {rankedClusterCards.map((clusterText, idx) => (
-                    <TouchableOpacity
-                      key={`ranked-cluster-${idx}`}
-                      style={[
-                        styles.clusterCard,
-                        styles.clusterCardMobile,
-                        selectedRankedNewsIndex === idx ? styles.clusterCardSelected : null,
-                      ]}
-                      onPress={() => handleLearnMoreNews(clusterText, idx)}
-                    >
-                      <View style={styles.clusterCardBody}>{renderRichText(clusterText)}</View>
-                      {workflowGeneratedAt ? (
-                        <Text style={styles.clusterCardMetaText}>
-                          {isZh ? '生成时间' : 'Generated At'}: {formatGeneratedTimestamp(workflowGeneratedAt, preferredLanguage)}
-                        </Text>
-                      ) : null}
-                      <View style={styles.clusterLearnMoreButton}>
-                        <Text style={styles.clusterLearnMoreText}>{isZh ? '深入了解' : 'Learn More'}</Text>
-                      </View>
-                    </TouchableOpacity>
-                  ))}
+                  {rankedClusterCards.map((clusterText, idx) => renderNewsCard(clusterText, idx, true))}
                 </View>
               ) : (
                 <ScrollView
@@ -1123,26 +1296,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
                   showsHorizontalScrollIndicator={false}
                   contentContainerStyle={styles.clusterCardsRow}
                 >
-                  {rankedClusterCards.map((clusterText, idx) => (
-                    <TouchableOpacity
-                      key={`ranked-cluster-${idx}`}
-                      style={[
-                        styles.clusterCard,
-                        selectedRankedNewsIndex === idx ? styles.clusterCardSelected : null,
-                      ]}
-                      onPress={() => handleLearnMoreNews(clusterText, idx)}
-                    >
-                      <View style={styles.clusterCardBody}>{renderRichText(clusterText)}</View>
-                      {workflowGeneratedAt ? (
-                        <Text style={styles.clusterCardMetaText}>
-                          {isZh ? '生成时间' : 'Generated At'}: {formatGeneratedTimestamp(workflowGeneratedAt, preferredLanguage)}
-                        </Text>
-                      ) : null}
-                      <View style={styles.clusterLearnMoreButton}>
-                        <Text style={styles.clusterLearnMoreText}>{isZh ? '深入了解' : 'Learn More'}</Text>
-                      </View>
-                    </TouchableOpacity>
-                  ))}
+                  {rankedClusterCards.map((clusterText, idx) => renderNewsCard(clusterText, idx, false))}
                 </ScrollView>
               )}
             </View>
@@ -1200,7 +1354,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
                   <Text style={styles.bulkSummaryTitle}>{item.name}</Text>
                   <Text style={styles.bulkSummaryUrl}>{item.url}</Text>
                   <View style={styles.bulkSummaryBody}>
-                    {renderRichText(item.summary)}
+                    {renderRichText(tidySourceSummary(item.summary, isZh))}
                   </View>
                 </View>
               ))
@@ -1651,12 +1805,12 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   clusterCard: {
-    width: 320,
+    width: 340,
     backgroundColor: '#ffffff',
     borderRadius: 14,
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    padding: 12,
+    padding: 14,
     shadowColor: '#0f172a',
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.08,
@@ -1673,6 +1827,78 @@ const styles = StyleSheet.create({
   },
   clusterCardBody: {
     gap: 4,
+  },
+  clusterSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  clusterSectionUpdated: {
+    fontSize: 12,
+    color: '#64748b',
+  },
+  newsCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  newsRankBadge: {
+    minWidth: 24,
+    height: 24,
+    borderRadius: 12,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#f1f5f9',
+    marginTop: 1,
+  },
+  newsRankBadgeTop: {
+    backgroundColor: '#0f766e',
+  },
+  newsRankText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  newsRankTextTop: {
+    color: '#ffffff',
+  },
+  newsCardTitle: {
+    flex: 1,
+    fontSize: 15,
+    lineHeight: 21,
+    fontWeight: '700',
+    color: '#0f172a',
+    letterSpacing: -0.2,
+  },
+  newsCardMeta: {
+    marginTop: 6,
+    marginLeft: 34,
+    fontSize: 12,
+    color: '#64748b',
+  },
+  newsCardBullets: {
+    marginTop: 10,
+    gap: 6,
+  },
+  newsCardBulletRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  newsCardBulletDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: '#94a3b8',
+    marginTop: 8,
+  },
+  newsCardBulletText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 19,
+    color: '#334155',
   },
   clusterCardMetaText: {
     marginTop: 8,

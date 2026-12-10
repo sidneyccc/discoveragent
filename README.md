@@ -31,9 +31,17 @@ npm run api
 
 ### How news refresh works (usage-based)
 
-Each refresh fetches the latest headlines from every source **without AI** (RSS/Atom feeds where
-available, otherwise headlines extracted from the homepage), then makes **one** AI call to cluster
-and rank them. How often that happens follows how much the app is used:
+Each refresh first fetches the latest headlines from every source **without AI** (RSS/Atom feeds where
+available, otherwise headlines extracted from the homepage). Then, **in parallel**, the AI writes a short
+summary for each source (from its headlines) and clusters and ranks the top stories. Because the calls run
+in parallel, a refresh takes about as long as the slowest single AI call. A source whose headlines have not
+changed reuses its previous summary instead of making a new AI call. Each AI call times out after 30-45s,
+and if a per-source summary fails, that source shows its plain headlines instead.
+
+While a refresh runs, the page streams results: each source's headlines appear as soon as they are
+fetched, its AI summary replaces them when ready, and the ranked stories appear when clustering finishes.
+
+How often refreshes happen follows how much the app is used:
 
 | Usage | Digest is refreshed when older than |
 | --- | --- |
