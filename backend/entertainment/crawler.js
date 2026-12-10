@@ -1,7 +1,7 @@
 // Crawl engine: picks due targets, runs adapters, stores episodes, schedules the next run.
 const crypto = require('crypto');
 const { query } = require('./db');
-const { ADAPTERS } = require('./adapters');
+const { ADAPTERS, searchEpisodeRecap, RECAP_PROMPT_VERSION } = require('./adapters');
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -234,7 +234,48 @@ async function runDueCrawls({ limit = 12, budgetMs = 45000, force = false, slugs
   const lists = [...byDomain.values()];
   await runDomains(lists.filter((l) => l[0].adapter !== 'ai_web_search'));
   await runDomains(lists.filter((l) => l[0].adapter === 'ai_web_search'));
-  return { ran: results.length, durationMs: Date.now() - started, results };
+  const remaining = budgetMs - (Date.now() - started);
+  const recaps = remaining > 15000 ? await fillEpisodeRecaps({ limit: 4, budgetMs: remaining - 5000 }) : [];
+  return { ran: results.length, durationMs: Date.now() - started, results, recaps };
 }
 
-module.exports = { runDueCrawls, countDueTargets, computeNextRun, nextWeeklyAirtime };
+// Recaps for recently aired episodes that have none, newest first. Each episode is tried
+// once (ai_tasks remembers attempts), so a missing recap never costs more than one search.
+async function fillEpisodeRecaps({ limit = 4, budgetMs = 40000 } = {}) {
+  if (!(process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY)) return [];
+  const started = Date.now();
+  const { rows } = await query(
+    `SELECT e.id AS episode_id, e.number::float AS number, e.title, e.aired_at, sh.id AS show_id, sh.title AS show_title,
+            sh.aliases, sh.platform
+       FROM episodes e JOIN shows sh ON sh.id = e.show_id AND sh.active
+      WHERE e.summary IS NULL AND COALESCE(e.aired_at, e.first_seen_at) > now() - interval '21 days'
+        AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash = 'ep:' || e.id::text)
+      ORDER BY COALESCE(e.aired_at, e.first_seen_at) DESC
+      LIMIT $1`,
+    [limit]
+  );
+  const out = await Promise.all(
+    rows.map(async (r) => {
+      if (Date.now() - started > budgetMs) return null;
+      try {
+        const res = await searchEpisodeRecap(
+          { title: r.show_title, aliases: r.aliases, platform: r.platform },
+          { number: r.number, title: r.title, aired_at: r.aired_at }
+        );
+        await query(
+          `INSERT INTO ai_tasks (kind, input_hash, prompt_version, provider, model, output)
+           VALUES ('episode_recap', $1, $2, 'claude', $3, $4) ON CONFLICT DO NOTHING`,
+          [`ep:${r.episode_id}`, RECAP_PROMPT_VERSION, res.model, { summary: res.summary }]
+        );
+        if (res.summary) await query('UPDATE episodes SET summary = $2, updated_at = now() WHERE id = $1 AND summary IS NULL', [r.episode_id, res.summary]);
+        return { show: r.show_title, number: r.number, found: Boolean(res.summary) };
+      } catch (error) {
+        return { show: r.show_title, number: r.number, error: String((error && error.message) || error).slice(0, 200) };
+      }
+    })
+  );
+  return out.filter(Boolean);
+}
+
+module.exports = {
+  fillEpisodeRecaps, runDueCrawls, countDueTargets, computeNextRun, nextWeeklyAirtime };

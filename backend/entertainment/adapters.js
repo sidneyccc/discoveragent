@@ -263,10 +263,47 @@ async function aiWebSearchAdapter({ show }) {
   };
 }
 
+const RECAP_PROMPT_VERSION = 'episode-recap-v1';
+
+// One web search for one episode's plot. Returns a short Simplified Chinese recap or null.
+async function searchEpisodeRecap(show, episode) {
+  const client = getClaude();
+  const model = process.env.CLAUDE_MODEL || 'claude-haiku-5-5';
+  const prompt = `Use web search to find what happens in this episode of a Chinese show.
+Show: ${show.title}${show.aliases && show.aliases.length ? ` (also known as: ${show.aliases.join(', ')})` : ''}
+Platform: ${show.platform || 'unknown'}
+Episode: ${episode.number}${episode.title ? ` 「${episode.title}」` : ''}${episode.aired_at ? `, aired ${String(episode.aired_at).slice(0, 10)}` : ''}
+
+Look for episode guides, Bilibili/Baidu/Weibo/Douban discussion, or news. Reply with ONLY one JSON object:
+{"summary": "2-3 sentence Simplified Chinese recap of the main plot events of THIS episode"|null}
+Use null if you cannot find this specific episode; never invent events.`;
+  const messages = [{ role: 'user', content: prompt }];
+  let response;
+  for (let turn = 0; turn < 3; turn += 1) {
+    response = await client.messages.create(
+      {
+        model,
+        max_tokens: 2000,
+        output_config: { effort: 'low' },
+        tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: 3 }],
+        messages,
+      },
+      { timeout: 40000 }
+    );
+    if (response.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: response.content });
+  }
+  if (response.stop_reason === 'refusal') return { summary: null, model: response.model };
+  const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const data = extractJson(text);
+  const summary = typeof data.summary === 'string' && data.summary.trim() ? data.summary.trim() : null;
+  return { summary, model: response.model, promptVersion: RECAP_PROMPT_VERSION };
+}
+
 const ADAPTERS = {
   bangumi_api: bangumiAdapter,
   bilibili_pgc: bilibiliAdapter,
   ai_web_search: aiWebSearchAdapter,
 };
 
-module.exports = { ADAPTERS, extractJson, aiSearchPrompt };
+module.exports = { ADAPTERS, extractJson, aiSearchPrompt, searchEpisodeRecap, RECAP_PROMPT_VERSION };
