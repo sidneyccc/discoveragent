@@ -123,6 +123,18 @@ const MIGRATIONS = [
     updated_at timestamptz NOT NULL DEFAULT now()
   );
   `,
+  // 2: premise provenance; one-time cleanup after the first production crawl, where sources
+  // ran in parallel and Bilibili numbering clashed with Bangumi's.
+  `
+  ALTER TABLE shows ADD COLUMN IF NOT EXISTS premise_source text;
+  DELETE FROM episodes e USING show_sources s
+   WHERE e.source_domain = 'bilibili' AND s.show_id = e.show_id AND s.domain_id = 'bangumi';
+  UPDATE episodes SET first_seen_at = COALESCE(aired_at, first_seen_at - interval '30 days');
+  UPDATE shows sh SET
+    latest_episode = (SELECT max(number) FROM episodes WHERE show_id = sh.id),
+    latest_episode_at = (SELECT max(aired_at) FROM episodes WHERE show_id = sh.id),
+    premise_source = CASE WHEN premise IS NULL THEN NULL ELSE 'source' END;
+  `,
 ];
 
 async function ensureSchema() {

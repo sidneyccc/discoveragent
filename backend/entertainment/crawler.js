@@ -39,7 +39,7 @@ function computeNextRun({ show, domainAdapter, ok, failures, episodeDates, now =
 
 async function loadDueTargets({ limit, force, slugs }) {
   const { rows } = await query(
-    `SELECT t.id AS target_id, t.consecutive_failures, s.id AS source_id, s.domain_id, s.external_id, s.query, s.url AS source_url,
+    `SELECT t.id AS target_id, t.consecutive_failures, t.last_run_at AS target_last_run_at, s.id AS source_id, s.priority AS source_priority, s.domain_id, s.external_id, s.query, s.url AS source_url,
             d.adapter, d.min_interval_ms, sh.*,
             EXISTS (SELECT 1 FROM show_sources s2 JOIN domains d2 ON d2.id = s2.domain_id
                     WHERE s2.show_id = sh.id AND d2.adapter <> 'ai_web_search' AND s2.enabled) AS has_free_source,
@@ -69,13 +69,32 @@ async function countDueTargets() {
 
 async function storeResult(row, result) {
   const showId = row.id;
-  const before = await query('SELECT count(*)::int AS n FROM episodes WHERE show_id = $1', [showId]);
-  const backfill = before.rows[0].n === 0; // first crawl of a show: old episodes are not "new"
+  // First run of a source: what it finds is back catalogue, not "new" episodes.
+  const backfill = !row.target_last_run_at;
+  // Only the best working source adds episode numbers; lower-priority sources only fill in
+  // titles, links and recaps for numbers it already has (platforms number seasons differently).
+  const better = await query(
+    `SELECT count(*)::int AS n FROM show_sources s JOIN domains d ON d.id = s.domain_id
+       LEFT JOIN crawl_targets t ON t.show_source_id = s.id
+      WHERE s.show_id = $1 AND s.enabled AND s.priority < $2 AND d.adapter <> 'ai_web_search'
+        AND COALESCE(t.last_status, 'pending') <> 'error'`,
+    [showId, row.source_priority]
+  );
+  const canInsert = better.rows[0].n === 0;
   let inserted = 0;
   // Titles like "第183话" / "183" only repeat the number.
   const cleanTitle = (t) => (t && !/^\s*(第\s*)?\d+(\.\d+)?\s*(话|話|集|期)?\s*$/.test(t) ? t.trim() : null);
   for (const raw of result.episodes) {
     const ep = { ...raw, title: cleanTitle(raw.title) };
+    if (!canInsert) {
+      await query(
+        `UPDATE episodes SET title = COALESCE(title, $3), summary = COALESCE(summary, $4), url = COALESCE(url, $5),
+                aired_at = COALESCE(aired_at, $6), updated_at = now()
+          WHERE show_id = $1 AND number = $2`,
+        [showId, ep.number, ep.title, ep.summary, ep.url, ep.airedAt]
+      );
+      continue;
+    }
     const { rows } = await query(
       `INSERT INTO episodes (show_id, number, title, aired_at, summary, url, source_domain, first_seen_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $8 THEN COALESCE($4::timestamptz, now() - interval '30 days') ELSE now() END)
@@ -92,9 +111,12 @@ async function storeResult(row, result) {
   }
   const s = result.show || {};
   const scheduleNote = s.scheduleNote && !(row.schedule && row.schedule.note) ? s.scheduleNote : null;
+  // The AI search writes a proper "what is this show about"; platform blurbs are often promos.
+  const isAi = row.adapter === 'ai_web_search';
   await query(
     `UPDATE shows SET
-       premise = COALESCE(premise, $2),
+       premise = CASE WHEN $8 AND $2::text IS NOT NULL THEN $2 ELSE COALESCE(premise, $2) END,
+       premise_source = CASE WHEN $8 AND $2::text IS NOT NULL THEN 'ai' WHEN premise IS NULL AND $2::text IS NOT NULL THEN 'source' ELSE premise_source END,
        cover_url = COALESCE(cover_url, $3),
        watch_url = COALESCE($4, watch_url),
        status = COALESCE($5, status),
@@ -104,7 +126,7 @@ async function storeResult(row, result) {
        latest_episode_at = (SELECT max(aired_at) FROM episodes WHERE show_id = $1),
        last_checked_at = now(), updated_at = now()
      WHERE id = $1`,
-    [showId, s.premise || null, s.coverUrl || null, s.watchUrl || null, s.status || null, s.nextSeasonNote || null, scheduleNote]
+    [showId, s.premise || null, s.coverUrl || null, s.watchUrl || null, s.status || null, s.nextSeasonNote || null, scheduleNote, isAi]
   );
   if (result.externalId || result.url) {
     await query('UPDATE show_sources SET external_id = COALESCE($2, external_id), url = COALESCE($3, url) WHERE id = $1', [
@@ -133,14 +155,14 @@ async function runTarget(row) {
       `SELECT EXISTS (SELECT 1 FROM show_sources s JOIN domains d ON d.id = s.domain_id JOIN crawl_targets t ON t.show_source_id = s.id
                        WHERE s.show_id = $1 AND d.adapter <> 'ai_web_search' AND t.last_status = 'ok'
                          AND t.last_run_at > now() - interval '3 days') AS ok,
-              (SELECT premise FROM shows WHERE id = $1) AS premise`,
+              (SELECT premise_source = 'ai' FROM shows WHERE id = $1) AS has_ai_premise`,
       [row.id]
     );
     row.free_source_ok = fresh.rows[0].ok;
-    row.premise = fresh.rows[0].premise;
+    row.has_ai_premise = fresh.rows[0].has_ai_premise;
   }
   // Skip paid AI search while a free source for the same show is working.
-  if (row.adapter === 'ai_web_search' && row.free_source_ok && row.premise) {
+  if (row.adapter === 'ai_web_search' && row.free_source_ok && row.has_ai_premise) {
     await query(`UPDATE crawl_runs SET finished_at = now(), status = 'skipped' WHERE id = $1`, [runId]);
     await query(`UPDATE crawl_targets SET next_run_at = now() + interval '7 days' WHERE id = $1`, [row.target_id]);
     return { slug: row.slug, domain: row.domain_id, status: 'skipped' };
@@ -152,9 +174,6 @@ async function runTarget(row) {
       show: row,
       source: { external_id: row.external_id, query: row.query, url: row.source_url },
     });
-    // Episode numbers from AI search can disagree with a working official source
-    // (season vs absolute numbering), so then it only fills in show info.
-    if (row.adapter === 'ai_web_search' && row.free_source_ok) result.episodes = [];
     const newEpisodes = await storeResult(row, result);
     const dates = (await query('SELECT aired_at FROM episodes WHERE show_id = $1 AND aired_at IS NOT NULL ORDER BY number DESC LIMIT 6', [row.id])).rows.map(
       (r) => new Date(r.aired_at).getTime()

@@ -146,15 +146,18 @@ async function bilibiliAdapter({ show, source }) {
   if (data.code !== 0 || !data.result) throw new Error(`Bilibili season API refused (code ${data.code})`);
   const r = data.result;
   const now = Date.now();
-  const episodes = (r.episodes || [])
+  const raw = r.episodes || [];
+  // Use the platform's own numbering; fall back to position only when no title has a number.
+  const anyNumbered = raw.some((e) => parseNumber(e.title) != null);
+  const episodes = raw
     .map((e, idx) => ({
-      number: parseNumber(e.title) ?? idx + 1,
+      number: anyNumbered ? parseNumber(e.title) : idx + 1,
       title: e.long_title || null,
       airedAt: e.pub_time ? new Date(e.pub_time * 1000).toISOString() : null,
       summary: null,
       url: e.link || (e.ep_id || e.id ? `https://www.bilibili.com/bangumi/play/ep${e.ep_id || e.id}` : null),
     }))
-    .filter((e) => !e.airedAt || Date.parse(e.airedAt) <= now);
+    .filter((e) => e.number != null && (!e.airedAt || Date.parse(e.airedAt) <= now));
   return {
     externalId,
     url: r.link || `https://www.bilibili.com/bangumi/play/ss${externalId}`,
