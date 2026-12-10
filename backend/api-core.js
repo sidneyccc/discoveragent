@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const { fetchSourceHeadlines, headlinesToSummary } = require('./news-sources');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
@@ -16,7 +17,8 @@ try {
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 10;
 const SOURCE_SUMMARY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const SOURCE_WORKFLOW_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// How long a digest is kept at all (serving stale is fine; freshness is decided per request).
+const SOURCE_WORKFLOW_CACHE_TTL_MS = 72 * 60 * 60 * 1000;
 const SOURCE_WORKFLOW_CACHE_TTL_SEC = Math.floor(SOURCE_WORKFLOW_CACHE_TTL_MS / 1000);
 const ASK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const ASK_CACHE_TTL_SEC = Math.floor(ASK_CACHE_TTL_MS / 1000);
@@ -961,7 +963,7 @@ async function categorizeSourceSummaries({ sourceSummaries, preferredLanguage, w
   const payload = normalized
     .map(
       (s, idx) =>
-        `### Source ${idx + 1}: ${s.name}\nURL: ${s.url || 'N/A'}\nSummary:\n${s.summary.slice(0, 3000)}`
+        `### Source ${idx + 1}: ${s.name}\nURL: ${s.url || 'N/A'}\nHeadlines:\n${s.summary.slice(0, 3000)}`
     )
     .join('\n\n');
 
@@ -969,26 +971,26 @@ async function categorizeSourceSummaries({ sourceSummaries, preferredLanguage, w
 Preferred output language: ${targetLanguage || 'same as user language'}
 Workflow generated at: ${workflowGeneratedAt}
 
-You are given per-source summaries. Cluster and prioritize the shared stories.
+You are given the latest headlines from each source (with publish times when known). Cluster and prioritize the shared stories.
 
 Requirements:
-1) Rank clustered items by coverage breadth (most sources mentioning first).
-2) Cap to 20 items maximum.
+1) Output a numbered list ("1. Title: ...") ranked by coverage breadth (most sources mentioning first).
+2) Cap to 12 items maximum.
 3) For each item include this exact field order:
    - Title: <short headline>
    - Sources: <comma-separated source names>
    - Source count: <N>
    - Source Dates: <source name=YYYY-MM-DD HH:mm TZ or Unknown; source name=...>
    - Generated At: ${workflowGeneratedAt}
-   - 2-4 concise bullet points
+   - 2-3 concise bullet points
 4) Mention meaningful disagreement where present.
-5) Keep high-signal topics only.
+5) Keep high-signal topics only; skip ads, promos, sports scores and celebrity trivia unless widely covered.
 6) If preferred language is provided, output in that language.
 7) Do not mention underlying model, vendor, or provider.
-8) Remove items that are unclear, incoherent, or nonsensical.
-9) If an explicit source publish/update time is not available from the source summaries, write "Unknown" instead of guessing.
+8) Only use facts present in the headlines; do not invent details.
+9) Use the "Source Date" values given; write "Unknown" when none is given.
 
-Per-source summaries:
+Headlines by source:
 ${payload}
 `.trim();
 
@@ -1109,53 +1111,136 @@ async function setAskInRedis(cacheKey, value) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Usage-aware freshness
+//
+// The news digest costs one AI call per refresh, so we only refresh as often as
+// the app is actually used:
+//   - active  (visited on >= 3 of the last 7 days, or >= 3 visits in 24h): 12h
+//   - normal  (otherwise):                                                  24h
+//   - idle    (no visit in the last 24h): background refresh is paused; the
+//     next visit shows the last digest immediately and refreshes it.
+// ---------------------------------------------------------------------------
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const ACTIVE_MAX_AGE_MS = 12 * HOUR_MS;
+const NORMAL_MAX_AGE_MS = 24 * HOUR_MS;
+const VISIT_LOG_WINDOW_MS = 7 * DAY_MS;
+const VISIT_DEDUPE_MS = 30 * 60 * 1000;
+
+function getFreshnessPolicy(visitTimestamps, now = Date.now()) {
+  const visits = (Array.isArray(visitTimestamps) ? visitTimestamps : [])
+    .map(Number)
+    .filter((ts) => Number.isFinite(ts) && ts <= now && now - ts <= VISIT_LOG_WINDOW_MS)
+    .sort((a, b) => a - b);
+  const lastVisitAt = visits.length ? visits[visits.length - 1] : 0;
+  const visits24h = visits.filter((ts) => now - ts <= DAY_MS).length;
+  const activeDays = new Set(visits.map((ts) => Math.floor((now - ts) / DAY_MS))).size;
+  const isActive = activeDays >= 3 || visits24h >= 3;
+  const maxAgeMs = isActive ? ACTIVE_MAX_AGE_MS : NORMAL_MAX_AGE_MS;
+  const idle = !lastVisitAt || now - lastVisitAt > DAY_MS;
+  return {
+    tier: idle ? 'idle' : isActive ? 'active' : 'normal',
+    maxAgeMs,
+    backgroundRefresh: !idle,
+    lastVisitAt,
+    visits24h,
+    activeDays,
+  };
+}
+
+function clampMaxAgeMs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return NORMAL_MAX_AGE_MS;
+  return Math.min(Math.max(n, HOUR_MS), SOURCE_WORKFLOW_CACHE_TTL_MS);
+}
+
+function getRedisVisitsKey(preferredLanguage) {
+  return `${REDIS_KEY_PREFIX}:visits:${normalizePreferredLanguage(preferredLanguage) || 'default'}`;
+}
+
+const memoryVisits = new Map();
+
+async function recordVisit(preferredLanguage, now = Date.now()) {
+  const lang = normalizePreferredLanguage(preferredLanguage) || 'default';
+  const list = (memoryVisits.get(lang) || []).filter((ts) => now - ts <= VISIT_LOG_WINDOW_MS);
+  if (!list.length || now - list[list.length - 1] > VISIT_DEDUPE_MS) list.push(now);
+  memoryVisits.set(lang, list);
+
+  if (!isRedisEnabled()) return;
+  const key = getRedisVisitsKey(lang);
+  try {
+    const last = await redisCommand(['ZREVRANGE', key, '0', '0', 'WITHSCORES']);
+    const lastTs = Array.isArray(last) && last.length >= 2 ? Number(last[1]) : 0;
+    if (lastTs && now - lastTs <= VISIT_DEDUPE_MS) return;
+    await redisCommand(['ZADD', key, String(now), String(now)]);
+    await redisCommand(['ZREMRANGEBYSCORE', key, '-inf', String(now - VISIT_LOG_WINDOW_MS)]);
+    await redisCommand(['EXPIRE', key, String(Math.floor(VISIT_LOG_WINDOW_MS / 1000))]);
+  } catch (error) {
+    console.warn('Redis visit write failed:', error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function getVisits(preferredLanguage, now = Date.now()) {
+  const lang = normalizePreferredLanguage(preferredLanguage) || 'default';
+  if (isRedisEnabled()) {
+    try {
+      const raw = await redisCommand([
+        'ZRANGEBYSCORE',
+        getRedisVisitsKey(lang),
+        String(now - VISIT_LOG_WINDOW_MS),
+        '+inf',
+      ]);
+      if (Array.isArray(raw)) return raw.map(Number).filter(Number.isFinite);
+    } catch (error) {
+      console.warn('Redis visit read failed:', error instanceof Error ? error.message : String(error));
+    }
+  }
+  return memoryVisits.get(lang) || [];
+}
+
 async function runSourceWorkflow({ sources, preferredLanguage }) {
   const startedAt = Date.now();
   const workflowGeneratedAt = new Date().toISOString();
-  const sourceList = Array.isArray(sources) ? sources : [];
+  const sourceList = (Array.isArray(sources) ? sources : [])
+    .filter((s) => s && typeof s.name === 'string' && typeof s.url === 'string')
+    .slice(0, 20);
   if (!sourceList.length) {
     throw new ApiError(400, 'At least one source is required.');
   }
 
   try {
-    const sourceSummaries = await Promise.all(
-      sourceList.map(async (source) => {
-        try {
-          const result = await summarizeSource({
-            sourceName: source.name,
-            sourceUrl: source.url,
-            preferredLanguage,
-          });
-
-          return {
-            name: String(source.name || '').trim(),
-            url: String(source.url || '').trim(),
-            summary: result.summary || '',
-            error: '',
-            isDisplayable: result.isDisplayable !== false,
-            unusableReason: result.unusableReason || '',
-          };
-        } catch (error) {
-          return {
-            name: String(source.name || '').trim(),
-            url: String(source.url || '').trim(),
-            summary: '',
-            error: error instanceof Error ? error.message : 'Failed to summarize source.',
-            isDisplayable: false,
-            unusableReason: '',
-          };
-        }
-      })
+    // Step 1: fetch headlines for every source in parallel. No AI calls here.
+    const fetched = await Promise.all(
+      sourceList.map((source) =>
+        fetchSourceHeadlines({ name: String(source.name).trim(), url: String(source.url).trim() })
+      )
     );
 
-    const usable = sourceSummaries.filter((s) => !s.error && s.summary && s.isDisplayable !== false);
+    const sourceSummaries = fetched.map((entry) => ({
+      name: entry.name,
+      url: entry.url,
+      summary: entry.headlines.length ? headlinesToSummary(entry.headlines) : '',
+      error: entry.error,
+      isDisplayable: !entry.error && entry.headlines.length > 0,
+      unusableReason: entry.unusableReason,
+      method: entry.method,
+      headlineCount: entry.headlines.length,
+    }));
+
+    const usable = fetched.filter((entry) => !entry.error && entry.headlines.length);
     const failedCount = sourceSummaries.filter((s) => s.error).length;
     const hiddenCount = sourceSummaries.filter((s) => !s.error && s.isDisplayable === false).length;
 
+    // Step 2: one AI call clusters and ranks all headlines.
     let clustered = '';
     if (usable.length) {
       const clusteredRes = await categorizeSourceSummaries({
-        sourceSummaries: usable.map((s) => ({ name: s.name, url: s.url, summary: s.summary })),
+        sourceSummaries: usable.map((entry) => ({
+          name: entry.name,
+          url: entry.url,
+          summary: headlinesToSummary(entry.headlines),
+        })),
         preferredLanguage,
         workflowGeneratedAt,
       });
@@ -1171,6 +1256,8 @@ async function runSourceWorkflow({ sources, preferredLanguage }) {
         failedCount,
         hiddenCount,
         usableCount: usable.length,
+        aiCalls: usable.length ? 1 : 0,
+        durationMs: Date.now() - startedAt,
       },
       generatedAt: workflowGeneratedAt,
     };
@@ -1197,77 +1284,126 @@ async function runSourceWorkflow({ sources, preferredLanguage }) {
   }
 }
 
-async function getSourceWorkflow({ sources, preferredLanguage, forceRefresh = false }) {
+async function readCachedWorkflow(key) {
+  const redisCached = await getWorkflowFromRedis(key);
+  const memoryCached = sourceWorkflowCache.get(key);
+  if (redisCached && (!memoryCached || redisCached.ts >= memoryCached.ts)) {
+    return { ...redisCached, backend: 'redis' };
+  }
+  if (memoryCached) return { ...memoryCached, backend: 'memory' };
+  return null;
+}
+
+/**
+ * Options:
+ *   forceRefresh  - always rebuild (manual "Discover Latest Highlights" button).
+ *   maxAgeMs      - cached digest younger than this is served as-is (usage-based, 1h..72h).
+ *   allowStale    - when the cache is older than maxAgeMs, return it with cache.stale=true
+ *                   instead of rebuilding, so the page renders instantly; the client then
+ *                   asks again with allowStale=false to refresh in the background.
+ *   visit         - record an app visit (drives the usage-based schedule).
+ */
+async function getSourceWorkflow({
+  sources,
+  preferredLanguage,
+  forceRefresh = false,
+  maxAgeMs,
+  allowStale = false,
+  visit = false,
+}) {
   const key = getSourceWorkflowCacheKey({ sources, preferredLanguage });
-  const now = Date.now();
-  const redisCached = !forceRefresh ? await getWorkflowFromRedis(key) : null;
-  if (!forceRefresh && redisCached && now - redisCached.ts < SOURCE_WORKFLOW_CACHE_TTL_MS) {
-    return {
-      ...redisCached.value,
-      cache: {
-        hit: true,
-        stale: false,
-        ttlMs: SOURCE_WORKFLOW_CACHE_TTL_MS,
-        ageMs: now - redisCached.ts,
-        backend: 'redis',
-      },
-    };
+  const effectiveMaxAgeMs = clampMaxAgeMs(maxAgeMs);
+  if (visit) await recordVisit(preferredLanguage);
+
+  const cacheInfo = (entry, extra = {}) => ({
+    hit: true,
+    stale: false,
+    maxAgeMs: effectiveMaxAgeMs,
+    ttlMs: effectiveMaxAgeMs,
+    ageMs: Date.now() - entry.ts,
+    backend: entry.backend,
+    ...extra,
+  });
+
+  if (!forceRefresh) {
+    const cached = await readCachedWorkflow(key);
+    if (cached) {
+      const ageMs = Date.now() - cached.ts;
+      if (ageMs < effectiveMaxAgeMs) {
+        return { ...cached.value, cache: cacheInfo(cached) };
+      }
+      if (allowStale) {
+        return { ...cached.value, cache: cacheInfo(cached, { stale: true }) };
+      }
+    }
   }
 
-  const cached = sourceWorkflowCache.get(key);
-
-  if (!forceRefresh && cached && now - cached.ts < SOURCE_WORKFLOW_CACHE_TTL_MS) {
-    return {
-      ...cached.value,
-      cache: {
-        hit: true,
-        stale: false,
-        ttlMs: SOURCE_WORKFLOW_CACHE_TTL_MS,
-        ageMs: now - cached.ts,
-        backend: 'memory',
-      },
-    };
+  if (!sourceWorkflowInFlight.has(key)) {
+    const promise = runSourceWorkflow({ sources, preferredLanguage })
+      .then(async (value) => {
+        sourceWorkflowCache.set(key, { ts: Date.now(), value });
+        await setWorkflowInRedis(key, value);
+        return value;
+      })
+      .finally(() => {
+        sourceWorkflowInFlight.delete(key);
+      });
+    sourceWorkflowInFlight.set(key, promise);
   }
 
-  if (sourceWorkflowInFlight.has(key)) {
-    const value = await sourceWorkflowInFlight.get(key);
-    const current = sourceWorkflowCache.get(key);
-    return {
-      ...value,
-      cache: {
-        hit: !!current,
-        stale: false,
-        ttlMs: SOURCE_WORKFLOW_CACHE_TTL_MS,
-        ageMs: current ? now - current.ts : 0,
-        backend: 'memory',
-      },
-    };
-  }
-
-  const promise = runSourceWorkflow({ sources, preferredLanguage })
-    .then((value) => {
-      sourceWorkflowCache.set(key, { ts: Date.now(), value });
-      return setWorkflowInRedis(key, value).then(() => value);
-    })
-    .catch((error) => {
-      throw error;
-    })
-    .finally(() => {
-      sourceWorkflowInFlight.delete(key);
-    });
-
-  sourceWorkflowInFlight.set(key, promise);
-  const value = await promise;
+  const value = await sourceWorkflowInFlight.get(key);
   return {
     ...value,
     cache: {
-      hit: Boolean(cached || redisCached),
+      hit: false,
       stale: false,
-      ttlMs: SOURCE_WORKFLOW_CACHE_TTL_MS,
+      maxAgeMs: effectiveMaxAgeMs,
+      ttlMs: effectiveMaxAgeMs,
       ageMs: 0,
       backend: isRedisEnabled() ? 'redis+memory' : 'memory',
     },
   };
+}
+
+/**
+ * Scheduled (cron / local timer) refresh that follows app usage.
+ * For each language: skip if nobody visited in 24h (paused) or the digest is
+ * still fresh for the current usage tier; otherwise rebuild once.
+ */
+async function runUsageAwareRefresh({ sources, languages, trigger = 'scheduled', now = Date.now() }) {
+  const results = [];
+  for (const lang of languages) {
+    const visits = await getVisits(lang, now);
+    const policy = getFreshnessPolicy(visits, now);
+    const key = getSourceWorkflowCacheKey({ sources, preferredLanguage: lang });
+    const cached = await readCachedWorkflow(key);
+    const ageMs = cached ? now - cached.ts : Infinity;
+    // Allow 1h slack so a daily cron still refreshes a "24h" digest that is 23.5h old.
+    const due = ageMs >= policy.maxAgeMs - HOUR_MS;
+
+    if (!policy.backgroundRefresh) {
+      results.push({ lang, action: 'skipped', reason: 'no visits in the last 24h (paused until next visit)', policy });
+      continue;
+    }
+    if (!due) {
+      results.push({ lang, action: 'skipped', reason: `digest is ${Math.round(ageMs / 60000)} min old, still fresh`, policy });
+      continue;
+    }
+    try {
+      const value = await getSourceWorkflow({ sources, preferredLanguage: lang, forceRefresh: true });
+      results.push({
+        lang,
+        action: 'refreshed',
+        policy,
+        usableCount: value?.meta?.usableCount || 0,
+        totalSources: value?.meta?.totalSources || 0,
+      });
+    } catch (error) {
+      results.push({ lang, action: 'failed', error: error instanceof Error ? error.message : String(error), policy });
+    }
+  }
+  console.log(`[source-refresh] ${trigger}: ${results.map((r) => `${r.lang}=${r.action}`).join(', ')}`);
+  return results;
 }
 
 async function transcribe({ audioBase64, mimeType }) {
@@ -1323,6 +1459,8 @@ module.exports = {
   summarizeAndClusterSources,
   categorizeSourceSummaries,
   getSourceWorkflow,
+  runUsageAwareRefresh,
+  getFreshnessPolicy,
   transcribe,
   recordApiUsage,
   getUsageMetricsSnapshot,

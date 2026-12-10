@@ -1,4 +1,4 @@
-const { ApiError, getSourceWorkflow, recordApiUsage } = require('../backend/api-core');
+const { ApiError, runUsageAwareRefresh, recordApiUsage } = require('../backend/api-core');
 
 const DEFAULT_PERIODIC_SOURCES = [
   { name: 'Reuters', url: 'https://www.reuters.com' },
@@ -63,33 +63,27 @@ module.exports = async function handler(req, res) {
   }
 
   const sources = parseRefreshSourcesFromEnv();
-  const preferredLanguage = String(process.env.SOURCE_REFRESH_LANG || 'en-US').trim();
-  const forceRefresh = String(process.env.SOURCE_REFRESH_FORCE || 'true').trim().toLowerCase() === 'true';
+  const languages = String(process.env.SOURCE_REFRESH_LANGS || 'en-US,zh-CN')
+    .split(',')
+    .map((lang) => lang.trim())
+    .filter(Boolean);
 
   try {
-    const result = await getSourceWorkflow({
-      sources,
-      preferredLanguage,
-      forceRefresh,
-    });
+    // Refreshes only languages that were used in the last 24h and whose digest is due.
+    const results = await runUsageAwareRefresh({ sources, languages, trigger: 'vercel-cron' });
 
     recordApiUsage({
       endpoint,
       method: req.method,
       statusCode: 200,
       durationMs: Date.now() - startTs,
-      cacheHit: Boolean(result?.cache?.hit),
-      cacheBackend: typeof result?.cache?.backend === 'string' ? result.cache.backend : '',
     });
 
     return res.status(200).json({
       ok: true,
-      refreshedAt: new Date().toISOString(),
-      sourceCount: Number(result?.meta?.totalSources || sources.length),
-      usableCount: Number(result?.meta?.usableCount || 0),
-      failedCount: Number(result?.meta?.failedCount || 0),
-      hiddenCount: Number(result?.meta?.hiddenCount || 0),
-      cache: result?.cache || {},
+      checkedAt: new Date().toISOString(),
+      sourceCount: sources.length,
+      results,
     });
   } catch (error) {
     if (error instanceof ApiError) {

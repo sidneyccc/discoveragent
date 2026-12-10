@@ -29,43 +29,44 @@ npm run web
 npm run api
 ```
 
-The local API server now runs a background source refresh job by default (startup + every 30 minutes), independent of page loads.
+### How news refresh works (usage-based)
 
-Optional env vars for the background refresh:
+Each refresh fetches the latest headlines from every source **without AI** (RSS/Atom feeds where
+available, otherwise headlines extracted from the homepage), then makes **one** AI call to cluster
+and rank them. How often that happens follows how much the app is used:
 
-- `SOURCE_REFRESH_ENABLED`: set to `false` to disable periodic refresh
-- `SOURCE_REFRESH_ON_START`: set to `false` to skip immediate startup refresh
-- `SOURCE_REFRESH_INTERVAL_MS`: refresh interval in milliseconds (minimum 60000)
-- `SOURCE_REFRESH_FORCE`: set to `true` to bypass cache and force full refresh each run (default: `true`)
-- `SOURCE_REFRESH_LANG`: preferred language passed into source workflow (default: `en-US`)
-- `SOURCE_REFRESH_LANGS`: optional comma-separated language list to prewarm multiple caches (example: `zh-CN,en-US`)
+| Usage | Digest is refreshed when older than |
+| --- | --- |
+| Active: opened on 3+ of the last 7 days, or 3+ times in 24h | 12 hours |
+| Normal: otherwise | 24 hours |
+| Idle: not opened for 24h+ | Background refresh paused; the next visit shows the last digest instantly and refreshes it in the background |
+
+- The page checks freshness when it opens and when the tab becomes visible again (no timers).
+- Tapping a ranked news card is the only thing that requests AI detail for it (no automatic prefetch).
+- "Discover Latest Highlights" always forces a rebuild.
+
+Per-source feed configuration lives in `backend/news-sources.js` (`SOURCE_FEEDS`). Reuters and AP have no
+public RSS, so they are read through Google News RSS restricted to their domain.
+
+The local API server (`npm run api`) checks hourly whether a refresh is due under the rules above.
+
+Optional env vars for the scheduled refresh:
+
+- `SOURCE_REFRESH_ENABLED`: set to `false` to disable the local scheduled check
+- `SOURCE_REFRESH_ON_START`: set to `true` to also check at startup (default: `false`)
+- `SOURCE_REFRESH_INTERVAL_MS`: how often the local server checks (default: 1 hour, minimum 60000)
+- `SOURCE_REFRESH_LANGS`: comma-separated languages to consider (default: `en-US,zh-CN`)
 - `SOURCE_REFRESH_SOURCES_JSON`: JSON array of `{ "name": "...", "url": "..." }` to override default source list
 
-### 3.1) Production periodic refresh (Vercel)
+### 3.1) Production scheduled refresh (Vercel)
 
-For serverless deployment, periodic refresh is handled by Vercel Cron (not `setInterval`):
+- Scheduled route: `/api/cron-source-refresh`, once daily (`0 1 * * *`) in `vercel.json`
+- It refreshes a language only if the app was opened in that language in the last 24h and the digest is due.
+  When the app is unused, the cron does nothing and costs nothing.
+- Visits are recorded in Redis, so the cron needs Redis to know about usage; without Redis it always skips.
+- Auth: set `CRON_SECRET` in Vercel environment variables (Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`).
 
-- Scheduled route: `/api/cron-source-refresh`
-- Schedule (Hobby/free): once daily (`0 1 * * *`) in `vercel.json`
-- Auth: set `CRON_SECRET` in Vercel environment variables
-
-Vercel Cron includes `Authorization: Bearer <CRON_SECRET>` automatically.  
-The refresh endpoint validates this token before running.
-
-If you upgrade to Vercel Pro, you can switch back to a higher-frequency schedule (for example every 30 minutes).
-
-### 3.2) Production periodic refresh every 6 hours (GitHub Actions)
-
-This repo includes `.github/workflows/cron-source-refresh.yml` to trigger refresh every 6 hours.
-
-Set these GitHub repository secrets:
-
-- `CRON_SECRET` (must match Vercel `CRON_SECRET`)
-- `CRON_ENDPOINT` (optional, defaults to `https://discoveragent.vercel.app/api/cron-source-refresh`)
-
-You can also trigger it manually from GitHub Actions using `workflow_dispatch`.
-
-For the website to reuse prewarmed cache across Vercel serverless instances, configure Redis (`REDIS_REST_URL` + `REDIS_REST_TOKEN`). Without Redis, the browser can still reuse its own local 6-hour cache, but server-side in-memory cache is not reliable across cold starts.
+For the website to reuse prewarmed cache across Vercel serverless instances, configure Redis (`REDIS_REST_URL` + `REDIS_REST_TOKEN`). Without Redis, the browser still keeps its own copy of the last digest (up to 3 days), but the server-side in-memory cache is not reliable across cold starts.
 
 ### 4) Optional: enable global Redis cache
 

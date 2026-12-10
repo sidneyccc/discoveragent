@@ -28,6 +28,9 @@ module.exports = async function handler(req, res) {
       sources: req.body?.sources,
       preferredLanguage: req.body?.preferredLanguage,
       forceRefresh: Boolean(req.body?.forceRefresh),
+      maxAgeMs: req.body?.maxAgeMs,
+      allowStale: Boolean(req.body?.allowStale),
+      visit: Boolean(req.body?.visit),
     });
 
     recordApiUsage({

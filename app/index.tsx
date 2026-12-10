@@ -136,8 +136,38 @@ const DEFAULT_SELECTED_SOURCES = [
   'Stack Overflow',
   'Wikipedia',
 ];
-const TOP_NEWS_PREFETCH_COUNT = 5;
-const WORKFLOW_CLIENT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// Keep the last digest for up to 3 days so the page can render instantly even when it is
+// out of date; whether it is "fresh enough" depends on how often the app is used.
+const WORKFLOW_CLIENT_CACHE_KEEP_MS = 72 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const VISIT_LOG_KEY = 'discoveragent:visits';
+const VISIT_LOG_WINDOW_MS = 7 * DAY_MS;
+const VISIT_DEDUPE_MS = 30 * 60 * 1000;
+
+// Mirrors getFreshnessPolicy() in backend/api-core.js:
+// visited on >= 3 of the last 7 days (or >= 3 times today) -> refresh every 12h, else every 24h.
+function getUsageMaxAgeMs(visits: number[], now = Date.now()) {
+  const recent = visits.filter((ts) => now - ts <= VISIT_LOG_WINDOW_MS);
+  const visits24h = recent.filter((ts) => now - ts <= DAY_MS).length;
+  const activeDays = new Set(recent.map((ts) => Math.floor((now - ts) / DAY_MS))).size;
+  return activeDays >= 3 || visits24h >= 3 ? 12 * HOUR_MS : 24 * HOUR_MS;
+}
+
+function recordLocalVisit(now = Date.now()): number[] {
+  if (Platform.OS !== 'web' || typeof window === 'undefined' || !window.localStorage) return [now];
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(VISIT_LOG_KEY) || '[]');
+    const visits: number[] = (Array.isArray(raw) ? raw : [])
+      .map(Number)
+      .filter((ts: number) => Number.isFinite(ts) && now - ts <= VISIT_LOG_WINDOW_MS);
+    if (!visits.length || now - visits[visits.length - 1] > VISIT_DEDUPE_MS) visits.push(now);
+    window.localStorage.setItem(VISIT_LOG_KEY, JSON.stringify(visits));
+    return visits;
+  } catch {
+    return [now];
+  }
+}
 
 export default function HomeScreen() {
   const { width: viewportWidth } = useWindowDimensions();
@@ -178,6 +208,7 @@ export default function HomeScreen() {
   const [categorizedResult, setCategorizedResult] = useState('');
   const [categorizeError, setCategorizeError] = useState('');
   const [isAllSourcesLoading, setIsAllSourcesLoading] = useState(false);
+  const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [allSourcesError, setAllSourcesError] = useState('');
   const [allSourceSummaries, setAllSourceSummaries] = useState<Array<{
     name: string;
@@ -200,7 +231,6 @@ export default function HomeScreen() {
   const [isSourceListInteracting, setIsSourceListInteracting] = useState(false);
   const newsDetailCacheRef = useRef<Map<string, string>>(new Map());
   const newsDetailInFlightRef = useRef<Map<string, Promise<string>>>(new Map());
-  const newsPrefetchedKeysRef = useRef<Set<string>>(new Set());
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<any>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -444,7 +474,7 @@ export default function HomeScreen() {
       const data = parsed?.data;
       if (!ts || !data) return null;
 
-      if (Date.now() - ts >= WORKFLOW_CLIENT_CACHE_TTL_MS) {
+      if (Date.now() - ts >= WORKFLOW_CLIENT_CACHE_KEEP_MS) {
         window.localStorage.removeItem(getWorkflowClientCacheKey());
         return null;
       }
@@ -832,11 +862,19 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
     }
   };
 
-  const handleSummarizeAllSources = async (forceRefresh = false) => {
+  const handleSummarizeAllSources = async (
+    forceRefresh = false,
+    options: { maxAgeMs?: number; allowStale?: boolean; visit?: boolean; background?: boolean } = {}
+  ): Promise<any> => {
+    const { maxAgeMs, allowStale = false, visit = false, background = false } = options;
     const requestSeq = ++workflowRequestSeqRef.current;
-    setIsAllSourcesLoading(true);
+    if (background) {
+      setIsBackgroundRefreshing(true);
+    } else {
+      setIsAllSourcesLoading(true);
+    }
     setAllSourcesError('');
-    if (forceRefresh || !clusteredSourcesResult.trim()) {
+    if (!background && forceRefresh) {
       setAllSourceSummaries([]);
       setClusteredSourcesResult('');
       setClusteredSourcesMeta('');
@@ -861,6 +899,9 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
               sources: sources.map((s) => ({ name: s.name, url: s.url })),
               preferredLanguage,
               forceRefresh,
+              maxAgeMs,
+              allowStale,
+              visit,
             }),
             signal: controller.signal,
           });
@@ -884,11 +925,12 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       if (!res.ok) {
         throw new Error(typeof data?.error === 'string' ? data.error : 'Failed to fetch source workflow.');
       }
-      if (workflowRequestSeqRef.current !== requestSeq) return;
+      if (workflowRequestSeqRef.current !== requestSeq) return null;
       applyWorkflowResponse(data);
       writeWorkflowClientCache(data);
+      return data;
     } catch (error) {
-      if (workflowRequestSeqRef.current !== requestSeq) return;
+      if (workflowRequestSeqRef.current !== requestSeq) return null;
       if (error instanceof Error && error.name === 'AbortError') {
         setAllSourcesError(
           isZh
@@ -898,9 +940,38 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       } else {
         setAllSourcesError(isZh ? `无法连接 API 服务：${apiBaseUrl}` : `Could not connect to API server at ${apiBaseUrl}.`);
       }
+      return null;
     } finally {
-      if (workflowRequestSeqRef.current !== requestSeq) return;
-      setIsAllSourcesLoading(false);
+      if (workflowRequestSeqRef.current === requestSeq) {
+        setIsAllSourcesLoading(false);
+        setIsBackgroundRefreshing(false);
+      }
+    }
+  };
+
+  // Called when the page opens and whenever the tab becomes visible again.
+  // Refresh frequency follows usage: the digest is only rebuilt once it is older than
+  // 12h (frequent use) or 24h (occasional use). If the app sat unused, the last digest
+  // shows instantly and is refreshed in the background.
+  const checkNewsFreshness = async () => {
+    const visits = recordLocalVisit();
+    const maxAgeMs = getUsageMaxAgeMs(visits);
+    const cached = readWorkflowClientCache();
+    const hasContent = Boolean(cached);
+    if (cached) {
+      applyWorkflowResponse(cached.data, true);
+    }
+
+    // Cheap call (no AI): records the visit and returns the server's digest, even if stale.
+    const data = await handleSummarizeAllSources(false, {
+      maxAgeMs,
+      allowStale: true,
+      visit: true,
+      background: hasContent,
+    });
+    if (data?.cache?.stale) {
+      // Rebuild once (single AI call) while the stale digest stays on screen.
+      await handleSummarizeAllSources(false, { maxAgeMs, background: true });
     }
   };
 
@@ -927,53 +998,16 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
     setSelectedRankedNewsIndex(null);
   };
 
-  useEffect(() => {
-    newsPrefetchedKeysRef.current.clear();
-  }, [clusteredSourcesResult, preferredLanguage]);
 
   useEffect(() => {
-    if (!clusteredSourcesResult.trim()) return;
-    const topNewsItems = splitRankedClusters(clusteredSourcesResult)
-      .map((item) => String(item || '').trim())
-      .filter(Boolean)
-      .slice(0, TOP_NEWS_PREFETCH_COUNT);
+    void checkNewsFreshness();
 
-    topNewsItems.forEach((item) => {
-      const cacheKey = getNewsDetailCacheKey(item);
-      if (newsPrefetchedKeysRef.current.has(cacheKey)) return;
-      newsPrefetchedKeysRef.current.add(cacheKey);
-      void fetchNewsDetail(item).catch(() => {
-        newsPrefetchedKeysRef.current.delete(cacheKey);
-      });
-    });
-  }, [clusteredSourcesResult, fetchNewsDetail, getNewsDetailCacheKey]);
-
-  useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | null = null;
-    let timeout: ReturnType<typeof setTimeout> | null = null;
-
-    const beginRecurringRefresh = (initialDelayMs: number) => {
-      timeout = setTimeout(() => {
-        handleSummarizeAllSources(false);
-        interval = setInterval(() => {
-          handleSummarizeAllSources(false);
-        }, WORKFLOW_CLIENT_CACHE_TTL_MS);
-      }, initialDelayMs);
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void checkNewsFreshness();
     };
-
-    const cached = readWorkflowClientCache();
-    if (cached) {
-      applyWorkflowResponse(cached.data, true);
-      beginRecurringRefresh(Math.max(0, WORKFLOW_CLIENT_CACHE_TTL_MS - (Date.now() - cached.ts)));
-    } else {
-      handleSummarizeAllSources(false);
-      beginRecurringRefresh(WORKFLOW_CLIENT_CACHE_TTL_MS);
-    }
-
-    return () => {
-      if (timeout) clearTimeout(timeout);
-      if (interval) clearInterval(interval);
-    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [preferredLanguage]);
 
   useEffect(() => {
@@ -1039,7 +1073,16 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
             <View style={styles.bulkLoadingWrap}>
               <ActivityIndicator size="small" color="#2563eb" />
               <Text style={styles.bulkLoadingText}>
-                {isZh ? '正在并行抓取来源并生成摘要...' : 'Fetching sources in parallel and summarizing each source...'}
+                {isZh ? '正在抓取各来源头条并聚合排序...' : 'Fetching headlines from each source and ranking the top stories...'}
+              </Text>
+            </View>
+          ) : null}
+
+          {isBackgroundRefreshing && !isAllSourcesLoading ? (
+            <View style={styles.bulkLoadingWrap}>
+              <ActivityIndicator size="small" color="#2563eb" />
+              <Text style={styles.bulkLoadingText}>
+                {isZh ? '正在后台更新新闻（显示的是上次结果）...' : 'Updating in the background (showing the last digest)...'}
               </Text>
             </View>
           ) : null}

@@ -32,20 +32,16 @@ Business logic is centralized in `/backend/api-core.js` to keep behavior aligned
 4. Result is rendered as structured rich text.
 
 ### B) Source workflow flow
-1. Client posts source list + language to `/api/source-workflow`.
-2. `getSourceWorkflow()` checks:
-- Redis cache (if configured)
-- In-memory cache
-- Existing in-flight promise for same key
-3. On miss, `runSourceWorkflow()`:
-- Summarizes each source homepage
-- Filters unusable sources
-- Clusters usable summaries
-4. Response returns:
-- `sourceSummaries`
-- `clustered`
-- `meta` counts
-- `cache` metadata
+1. Client posts source list + language + `maxAgeMs` (from its usage) + `allowStale` + `visit` to `/api/source-workflow`.
+2. `getSourceWorkflow()` records the visit (Redis sorted set, 7-day window) and checks Redis, then memory:
+- digest younger than `maxAgeMs`: served as-is
+- older and `allowStale`: served with `cache.stale = true` (no AI call); the client then asks again without `allowStale`
+- identical concurrent rebuilds share one in-flight promise
+3. On rebuild, `runSourceWorkflow()`:
+- fetches headlines for every source in parallel via `backend/news-sources.js` (feeds first, homepage headline extraction as fallback; no AI)
+- hides sources with fewer than 3 headlines (login/captcha pages)
+- makes one AI call (`categorizeSourceSummaries`) to cluster and rank up to 12 stories
+4. Response returns `sourceSummaries` (headline lists, with `method` = feed/homepage), `clustered`, `meta` (including `aiCalls`), `cache`.
 
 ### C) Voice transcription fallback flow
 1. Browser speech recognition used if available.
@@ -59,23 +55,24 @@ Business logic is centralized in `/backend/api-core.js` to keep behavior aligned
 3. `getUsageMetricsSnapshot()` returns totals, endpoint stats, and recent requests.
 
 ## 4. Caching and Freshness
-- Source summary cache TTL: 10 minutes (memory).
-- Source workflow cache TTL: 7 hours (memory, optional Redis copy).
-- In-flight dedupe: identical workflow requests share one promise.
+Freshness follows usage (`getFreshnessPolicy` in `backend/api-core.js`, mirrored in `app/index.tsx`):
+- Active (visited on 3+ of the last 7 days, or 3+ visits in 24h): digest max age 12h.
+- Normal: 24h.
+- Idle (no visit in 24h): scheduled refresh paused; next visit serves the stale digest, then rebuilds in the background.
 
-Background refresh (local server process):
-- Configured in `/backend/server.js`.
-- Defaults:
-  - enabled: `true`
-  - run on start: `true`
-  - interval: 30 minutes
-  - force refresh: `true`
-- Overlap protection prevents concurrent refresh runs.
+Storage:
+- Server digest cache kept 72h (memory + optional Redis); staleness is decided per request.
+- Browser keeps the last digest 72h in localStorage and a 7-day visit log (`discoveragent:visits`).
+- Ask/news-detail cache: 6h.
 
-Frontend refresh behavior:
-- On app home screen mount: source workflow fetch runs once.
-- While page remains open: repeat every 6 hours.
-- Manual forced refresh is available via `Discover Latest Highlights`.
+Scheduled refresh (`runUsageAwareRefresh`):
+- Vercel Cron daily at 01:00 UTC; local server checks hourly.
+- Per language: skip if idle or not yet due (1h slack), otherwise one forced rebuild.
+
+Frontend:
+- Checks freshness on mount and when the tab becomes visible; no polling interval.
+- News-card detail is fetched only when tapped (no automatic prefetch).
+- `Discover Latest Highlights` forces a rebuild.
 
 ## 5. Data and State
 - No persistent relational/document database in current implementation.

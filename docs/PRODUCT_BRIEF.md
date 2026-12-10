@@ -36,11 +36,10 @@ Users who need credible, cross-source perspective synthesis spend too much time 
 - User opens Dashboard to view API totals, endpoint stats, cache hit/miss stats, and recent requests from `/api/metrics`.
 
 ## Key Product Behavior (Current Implementation)
-- Backend periodic source refresh job runs in the local Node server process:
-  - startup refresh enabled by default
-  - recurring refresh every 30 minutes by default
-  - forced refresh by default (bypasses cache)
-- Frontend source workflow also auto-runs on page load and every 6 hours while page is open.
+- News refresh follows usage: every 12h when the app is used often, every 24h otherwise, and paused
+  when the app has not been opened for a day (the next visit shows the last digest, then refreshes it).
+- Each refresh reads source headlines from feeds/homepages without AI and makes a single AI call to rank them.
+- News-card details are generated only when a card is tapped.
 - Trusted source prioritization is applied in categorization prompts.
 - Rate limiting is enforced at 10 requests/minute/IP.
 

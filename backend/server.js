@@ -7,6 +7,7 @@ const {
   summarizeAndClusterSources,
   categorizeSourceSummaries,
   getSourceWorkflow,
+  runUsageAwareRefresh,
   transcribe,
   recordApiUsage,
   getUsageMetricsSnapshot,
@@ -17,12 +18,14 @@ const {
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 3001);
 const SOURCE_REFRESH_ENABLED = String(process.env.SOURCE_REFRESH_ENABLED || 'true').trim().toLowerCase() !== 'false';
-const SOURCE_REFRESH_ON_START = String(process.env.SOURCE_REFRESH_ON_START || 'true').trim().toLowerCase() !== 'false';
+const SOURCE_REFRESH_ON_START = String(process.env.SOURCE_REFRESH_ON_START || 'false').trim().toLowerCase() === 'true';
+// How often to CHECK whether a refresh is due. Whether it actually refreshes depends on
+// app usage (see runUsageAwareRefresh in api-core.js): 12h when used a lot, 24h otherwise,
+// paused when the app has not been opened for a day.
 const SOURCE_REFRESH_INTERVAL_MS = Math.max(
   60 * 1000,
-  Number(process.env.SOURCE_REFRESH_INTERVAL_MS || 30 * 60 * 1000)
+  Number(process.env.SOURCE_REFRESH_INTERVAL_MS || 60 * 60 * 1000)
 );
-const SOURCE_REFRESH_FORCE = String(process.env.SOURCE_REFRESH_FORCE || 'true').trim().toLowerCase() === 'true';
 const SOURCE_REFRESH_LANG = String(process.env.SOURCE_REFRESH_LANG || 'en-US').trim();
 const SOURCE_REFRESH_LANGS = String(process.env.SOURCE_REFRESH_LANGS || '')
   .split(',')
@@ -73,23 +76,12 @@ async function runPeriodicSourceRefresh(trigger) {
   }
 
   refreshInProgress = true;
-  const startedAt = Date.now();
   try {
-    for (const refreshLanguage of REFRESH_LANGUAGES) {
-      const langStartedAt = Date.now();
-      const payload = await getSourceWorkflow({
-        sources: SOURCE_REFRESH_SOURCES,
-        preferredLanguage: refreshLanguage,
-        forceRefresh: SOURCE_REFRESH_FORCE,
-      });
-      const usableCount = Number(payload?.meta?.usableCount || 0);
-      const totalSources = Number(payload?.meta?.totalSources || SOURCE_REFRESH_SOURCES.length);
-      const cacheBackend = typeof payload?.cache?.backend === 'string' ? payload.cache.backend : 'memory';
-      console.log(
-        `[source-refresh] ${trigger} lang=${refreshLanguage} complete in ${Date.now() - langStartedAt}ms. usable=${usableCount}/${totalSources}, cache=${cacheBackend}`
-      );
-    }
-    console.log(`[source-refresh] ${trigger} run complete in ${Date.now() - startedAt}ms across ${REFRESH_LANGUAGES.length} language(s).`);
+    await runUsageAwareRefresh({
+      sources: SOURCE_REFRESH_SOURCES,
+      languages: REFRESH_LANGUAGES,
+      trigger,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[source-refresh] ${trigger} run failed: ${message}`);
@@ -105,7 +97,7 @@ function schedulePeriodicSourceRefresh() {
   }
 
   console.log(
-    `[source-refresh] Enabled. intervalMs=${SOURCE_REFRESH_INTERVAL_MS}, onStart=${SOURCE_REFRESH_ON_START}, forceRefresh=${SOURCE_REFRESH_FORCE}, sources=${SOURCE_REFRESH_SOURCES.length}, languages=${REFRESH_LANGUAGES.join(',')}`
+    `[source-refresh] Enabled. intervalMs=${SOURCE_REFRESH_INTERVAL_MS}, onStart=${SOURCE_REFRESH_ON_START}, sources=${SOURCE_REFRESH_SOURCES.length}, languages=${REFRESH_LANGUAGES.join(',')}`
   );
 
   if (SOURCE_REFRESH_ON_START) {
@@ -281,6 +273,9 @@ const server = http.createServer((req, res) => {
         sources: body.sources,
         preferredLanguage: body.preferredLanguage,
         forceRefresh: Boolean(body.forceRefresh),
+        maxAgeMs: body.maxAgeMs,
+        allowStale: Boolean(body.allowStale),
+        visit: Boolean(body.visit),
       }),
       (payload) => ({
         cacheHit: Boolean(payload?.cache?.hit),
