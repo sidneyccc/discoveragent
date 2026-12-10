@@ -50,6 +50,20 @@ async function getEntertainmentPayload() {
   const meta = (
     await query(`SELECT max(last_run_at) AS last_crawl_at FROM crawl_targets`)
   ).rows[0];
+  // Links open where you can watch: the platform page. Database pages (bgm.tv) are reference
+  // only and stay under 来源.
+  const watchable = (url, fallback) => {
+    const u = url && !/(^|\/\/)([a-z0-9-]+\.)*bgm\.tv\//i.test(url) ? url : fallback;
+    return u ? String(u).replace(/^http:\/\//, 'https://') : null;
+  };
+  for (const sh of shows) {
+    sh.watch_url = watchable(sh.watch_url, null);
+    for (const ep of sh.recent_episodes || []) ep.url = watchable(ep.url, sh.watch_url);
+  }
+  for (const u of updates) {
+    u.watch_url = watchable(u.watch_url, null);
+    u.latest_url = watchable(u.latest_url, u.watch_url);
+  }
   const images = await cachedImageKeys();
   const coverFor = (key, fallback) => (images.has(key) ? imageUrl(key) : fallback || null);
   for (const sh of shows) sh.cover = coverFor(`show:${sh.slug}`, null);
