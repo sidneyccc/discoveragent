@@ -26,7 +26,7 @@ Reply with ONLY one JSON object:
   "description": "ONE short Simplified Chinese sentence on what it is about, no spoilers",
   "reason": "ONE short Simplified Chinese sentence on why it fits this viewer",
   "source_url": "https://..."|null}]}
-Give 6 recommendations. Never invent titles.`;
+Give 6 to 8 recommendations, mixing AI 漫剧 and 国产动画. Use null for platform if you are not sure. Never invent titles.`;
 }
 
 const cleanTitle = (t) => String(t || '').replace(/[《》]/g, '').trim();
@@ -48,7 +48,7 @@ async function upsertItems(listKey, items, runStartedAt) {
         listKey,
         Number.isFinite(Number(it.rank)) ? Number(it.rank) : idx + 1,
         title,
-        it.platform || null,
+        it.platform && !/待|未知|unknown/i.test(it.platform) ? it.platform : null,
         it.kind === 'donghua' ? 'donghua' : 'ai_drama',
         Array.isArray(it.tags) ? it.tags.slice(0, 3).map(String) : [],
         it.description || null,

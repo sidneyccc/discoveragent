@@ -70,7 +70,9 @@ async function countDueTargets() {
                 AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%'
                                   AND a.created_at > now() - interval '2 days'))
           + (SELECT count(*) FROM shows sh WHERE sh.active AND NOT EXISTS (
-               SELECT 1 FROM images i WHERE i.key = 'show:' || sh.slug AND (i.bytes IS NOT NULL OR i.fetched_at > now() - interval '7 days'))) AS n`
+               SELECT 1 FROM images i WHERE i.key = 'show:' || sh.slug AND (i.bytes IS NOT NULL OR i.fetched_at > now() - interval '7 days')))
+          + (SELECT count(*) FROM discoveries d WHERE d.status <> 'dismissed' AND d.last_seen_at > now() - interval '30 days' AND NOT EXISTS (
+               SELECT 1 FROM images i WHERE i.key = 'disc:' || d.id AND (i.bytes IS NOT NULL OR i.fetched_at > now() - interval '7 days'))) AS n`
   );
   return Number(rows[0].n);
 }
