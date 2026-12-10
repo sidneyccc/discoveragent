@@ -1,4 +1,4 @@
-const { ApiError, getUsageMetricsSnapshot, recordApiUsage, enforceRateLimit, getClientIpFromReq } = require('../backend/api-core');
+const { ApiError, getUsageMetricsSnapshot, getAiProviderInfo, recordApiUsage, enforceRateLimit, getClientIpFromReq } = require('../backend/api-core');
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -24,7 +24,7 @@ module.exports = async function handler(req, res) {
     const ip = getClientIpFromReq(req);
     enforceRateLimit(ip);
 
-    const payload = await getUsageMetricsSnapshot();
+    const payload = { ...(await getUsageMetricsSnapshot()), ai: getAiProviderInfo() };
     recordApiUsage({ endpoint, method: req.method, statusCode: 200, durationMs: Date.now() - startTs });
     return res.status(200).json(payload);
   } catch (error) {

@@ -4,6 +4,23 @@ const { fetchSourceHeadlines, headlinesToSummary } = require('./news-sources');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+// Claude (Anthropic). The Vercel variable is named CLAUDE_API_KEY; ANTHROPIC_API_KEY also works.
+const CLAUDE_API_KEY = process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY;
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
+const CLAUDE_EFFORT = process.env.CLAUDE_REASONING_EFFORT || 'low';
+// AI_PROVIDER: "claude" | "openai" (that one first, the other as fallback) or "rotate"
+// (alternate between them per call). Default: Claude first when its key is set.
+const AI_PROVIDER = String(process.env.AI_PROVIDER || 'claude').trim().toLowerCase();
+let anthropicClient = null;
+function getAnthropicClient() {
+  if (!anthropicClient) {
+    const Anthropic = require('@anthropic-ai/sdk');
+    const AnthropicClass = Anthropic.default || Anthropic;
+    anthropicClient = new AnthropicClass({ apiKey: CLAUDE_API_KEY, maxRetries: 0 });
+  }
+  return anthropicClient;
+}
+const aiProviderStats = { claude: { ok: 0, failed: 0 }, openai: { ok: 0, failed: 0 }, lastError: null };
 const OPENAI_TRANSCRIBE_MODEL = process.env.OPENAI_TRANSCRIBE_MODEL || 'whisper-1';
 const REDIS_REST_URL = String(process.env.REDIS_REST_URL || '').trim().replace(/\/+$/, '');
 const REDIS_REST_TOKEN = String(process.env.REDIS_REST_TOKEN || '').trim();
@@ -566,7 +583,7 @@ async function getUsageMetricsSnapshot() {
 }
 
 function ensureApiKey() {
-  if (!OPENAI_API_KEY) {
+  if (!OPENAI_API_KEY && !CLAUDE_API_KEY) {
     throw new ApiError(500, 'AI service is not configured.');
   }
 }
@@ -663,7 +680,126 @@ async function fetchPageText(url) {
 
 const AI_REQUEST_TIMEOUT_MS = 45 * 1000;
 
-async function postResponsesApi(systemPrompt, userPrompt, { timeoutMs = AI_REQUEST_TIMEOUT_MS } = {}) {
+function snapshotProviderStats() {
+  return {
+    claude: { ...aiProviderStats.claude },
+    openai: { ...aiProviderStats.openai },
+  };
+}
+
+function diffProviderStats(before) {
+  const out = {};
+  for (const name of ['claude', 'openai']) {
+    out[name] = {
+      ok: aiProviderStats[name].ok - before[name].ok,
+      failed: aiProviderStats[name].failed - before[name].failed,
+    };
+  }
+  return out;
+}
+
+function getAiProviderInfo() {
+  return {
+    mode: AI_PROVIDER,
+    order: getProviderOrderPreview(),
+    claudeConfigured: Boolean(CLAUDE_API_KEY),
+    openaiConfigured: Boolean(OPENAI_API_KEY),
+    claudeModel: CLAUDE_MODEL,
+    claudeEffort: CLAUDE_EFFORT,
+    openaiModel: OPENAI_MODEL,
+    stats: snapshotProviderStats(),
+    lastError: aiProviderStats.lastError,
+  };
+}
+
+function getProviderOrderPreview() {
+  const available = [];
+  if (CLAUDE_API_KEY) available.push('claude');
+  if (OPENAI_API_KEY) available.push('openai');
+  if (available.length < 2) return available;
+  if (AI_PROVIDER === 'openai') return ['openai', 'claude'];
+  if (AI_PROVIDER === 'rotate') return ['rotate'];
+  return ['claude', 'openai'];
+}
+
+let rotateCounter = 0;
+function getProviderOrder() {
+  const available = [];
+  if (CLAUDE_API_KEY) available.push('claude');
+  if (OPENAI_API_KEY) available.push('openai');
+  if (available.length < 2) return available;
+  if (AI_PROVIDER === 'openai') return ['openai', 'claude'];
+  if (AI_PROVIDER === 'rotate') {
+    rotateCounter += 1;
+    return rotateCounter % 2 ? ['claude', 'openai'] : ['openai', 'claude'];
+  }
+  return ['claude', 'openai'];
+}
+
+// Calls the AI with the first available provider and falls back to the other on any
+// failure. Always returns an OpenAI Responses-shaped object ({ output_text, provider }).
+async function postResponsesApi(systemPrompt, userPrompt, options = {}) {
+  const order = getProviderOrder();
+  if (!order.length) throw new ApiError(500, 'AI service is not configured.');
+  let lastError = null;
+  for (const provider of order) {
+    try {
+      const result =
+        provider === 'claude'
+          ? await postClaudeMessages(systemPrompt, userPrompt, options)
+          : await postOpenAiResponses(systemPrompt, userPrompt, options);
+      aiProviderStats[provider].ok += 1;
+      return result;
+    } catch (error) {
+      aiProviderStats[provider].failed += 1;
+      aiProviderStats.lastError = `${provider}: ${error && error.message ? error.message : error}`;
+      console.warn(`AI provider ${provider} failed, ${order.length > 1 ? 'trying the next one' : 'no fallback'}:`, error && error.message);
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function postClaudeMessages(systemPrompt, userPrompt, { timeoutMs = AI_REQUEST_TIMEOUT_MS } = {}) {
+  const client = getAnthropicClient();
+  let response;
+  try {
+    response = await client.beta.messages.create(
+      {
+        model: CLAUDE_MODEL,
+        max_tokens: 16000,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+        output_config: { effort: CLAUDE_EFFORT },
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+      },
+      { timeout: timeoutMs }
+    );
+  } catch (error) {
+    const Anthropic = require('@anthropic-ai/sdk');
+    const AnthropicClass = Anthropic.default || Anthropic;
+    if (error instanceof AnthropicClass.APIConnectionTimeoutError) {
+      throw new ApiError(504, 'Claude timed out.');
+    }
+    if (error instanceof AnthropicClass.APIError) {
+      throw new ApiError(502, `Claude request failed (${error.status || 'network'}).`, error.message);
+    }
+    throw error;
+  }
+  if (response.stop_reason === 'refusal') {
+    throw new ApiError(502, 'Claude declined this request.');
+  }
+  const text = (response.content || [])
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('')
+    .trim();
+  if (!text) throw new ApiError(502, 'Claude returned no text.');
+  return { output_text: text, provider: 'claude', model: response.model };
+}
+
+async function postOpenAiResponses(systemPrompt, userPrompt, { timeoutMs = AI_REQUEST_TIMEOUT_MS } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let apiRes;
@@ -697,7 +833,8 @@ async function postResponsesApi(systemPrompt, userPrompt, { timeoutMs = AI_REQUE
     throw new ApiError(502, 'AI service request failed.', details);
   }
 
-  return apiRes.json();
+  const json = await apiRes.json();
+  return { ...json, provider: 'openai' };
 }
 
 async function ask(question) {
@@ -1330,6 +1467,7 @@ async function precomputeTopNewsDetails({ clustered, preferredLanguage, emit }) 
 async function runSourceWorkflow({ sources, preferredLanguage, emit = () => {} }) {
   const startedAt = Date.now();
   const workflowGeneratedAt = new Date().toISOString();
+  const providerStatsBefore = snapshotProviderStats();
   const sourceList = (Array.isArray(sources) ? sources : [])
     .filter((s) => s && typeof s.name === 'string' && typeof s.url === 'string')
     .slice(0, 20);
@@ -1420,6 +1558,7 @@ async function runSourceWorkflow({ sources, preferredLanguage, emit = () => {} }
         hiddenCount,
         usableCount: usable.length,
         aiCalls,
+        aiProviders: diffProviderStats(providerStatsBefore),
         durationMs: Date.now() - startedAt,
       },
       generatedAt: workflowGeneratedAt,
@@ -1651,6 +1790,7 @@ module.exports = {
   transcribe,
   recordApiUsage,
   getUsageMetricsSnapshot,
+  getAiProviderInfo,
   enforceRateLimit,
   getClientIpFromReq,
 };
