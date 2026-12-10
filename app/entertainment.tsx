@@ -35,6 +35,7 @@ type Show = {
   premise: string | null;
   tags: string[];
   cover_url: string | null;
+  cover: string | null;
   latest_episode: number | null;
   latest_episode_at: string | null;
   next_season_note: string | null;
@@ -55,6 +56,24 @@ type Update = {
   latest_summary: string | null;
   latest_url: string | null;
   first_seen_at: string;
+  cover: string | null;
+};
+
+type Discovery = {
+  id: number;
+  list_key: string;
+  rank: number | null;
+  title: string;
+  platform: string | null;
+  kind: string | null;
+  tags: string[];
+  description: string | null;
+  reason: string | null;
+  heat: string | null;
+  source_url: string | null;
+  source_name: string | null;
+  status: string;
+  cover: string | null;
 };
 
 type Payload = {
@@ -62,6 +81,8 @@ type Payload = {
   shows: Show[];
   updates: Update[];
   due: number;
+  discoveries?: { hot: Discovery[]; forYou: Discovery[]; updatedAt: number | null };
+  discoverDue?: boolean;
   lastCrawlAt?: string | null;
   generatedAt?: string;
 };
@@ -125,6 +146,22 @@ function statusLine(show: Show, isZh: boolean) {
   return parts.join(' · ');
 }
 
+const PLACEHOLDER_COLORS = ['#7c2d12', '#1e3a8a', '#581c87', '#065f46', '#9f1239', '#78350f'];
+
+function Cover({ uri, title, size = 'md' }: { uri: string | null; title: string; size?: 'sm' | 'md' }) {
+  const [failed, setFailed] = useState(false);
+  const dims = size === 'sm' ? styles.coverSm : styles.cover;
+  if (uri && !failed) {
+    return <Image source={{ uri }} style={dims} onError={() => setFailed(true)} resizeMode="cover" />;
+  }
+  const color = PLACEHOLDER_COLORS[[...title].reduce((a, c) => a + c.charCodeAt(0), 0) % PLACEHOLDER_COLORS.length];
+  return (
+    <View style={[dims, styles.coverPlaceholder, { backgroundColor: color }]}>
+      <Text style={[styles.coverPlaceholderText, size === 'sm' ? { fontSize: 14 } : null]}>{title.slice(0, 1)}</Text>
+    </View>
+  );
+}
+
 function openUrl(url: string | null | undefined) {
   if (url) Linking.openURL(url).catch(() => {});
 }
@@ -169,6 +206,15 @@ export default function EntertainmentScreen() {
           const refreshed = await fetch(`${apiBaseUrl}/api/entertainment`, { method: 'POST' });
           if (!cancelled && refreshed.ok) apply(await refreshed.json());
         }
+        // The weekly chart and recommendations refresh in the background too.
+        if (payload.configured && payload.discoverDue) {
+          const discovered = await fetch(`${apiBaseUrl}/api/entertainment`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'discover' }),
+          });
+          if (!cancelled && discovered.ok) apply(await discovered.json());
+        }
       } catch (e) {
         if (!cancelled) {
           setLoading(false);
@@ -183,13 +229,41 @@ export default function EntertainmentScreen() {
     };
   }, [apiBaseUrl, apply, isZh]);
 
+  const imageSrc = (cover: string | null | undefined) => (cover ? (cover.startsWith('/') ? `${apiBaseUrl}${cover}` : cover) : null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const runAction = async (body: Record<string, unknown>, busyKey: string) => {
+    setBusyId(busyKey);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/entertainment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) {
+        apply(await res.json());
+        // A newly followed show gets its first check right away.
+        if (body.action === 'follow') {
+          const crawled = await fetch(`${apiBaseUrl}/api/entertainment`, { method: 'POST' });
+          if (crawled.ok) apply(await crawled.json());
+        }
+      }
+    } catch {
+      // keep the current view; the next visit retries
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const isNewSinceLastVisit = (iso: string) =>
     lastSeenRef.current > 0 && new Date(iso).getTime() > lastSeenRef.current;
 
   const renderUpdate = (u: Update) => {
     const fresh = isNewSinceLastVisit(u.first_seen_at);
     return (
-      <Pressable key={u.slug} style={styles.updateCard} onPress={() => setExpanded(expanded === u.slug ? null : u.slug)}>
+      <Pressable key={u.slug} style={[styles.updateCard, styles.updateRow]} onPress={() => setExpanded(expanded === u.slug ? null : u.slug)}>
+        <Cover uri={imageSrc(u.cover)} title={u.title} size="sm" />
+        <View style={styles.updateBody}>
         <View style={styles.rowBetween}>
           <Text style={styles.updateTitle} numberOfLines={1}>
             {u.title}
@@ -216,7 +290,75 @@ export default function EntertainmentScreen() {
             <Text style={styles.linkText}>{isZh ? '去看 →' : 'Watch →'}</Text>
           </Pressable>
         ) : null}
+        </View>
       </Pressable>
+    );
+  };
+
+  const renderDiscovery = (d: Discovery, showRank: boolean) => {
+    const followed = d.status === 'followed';
+    return (
+      <View key={`${d.list_key}-${d.id}`} style={[styles.updateCard, styles.updateRow]}>
+        <View>
+          <Cover uri={imageSrc(d.cover)} title={d.title} size="sm" />
+          {showRank && d.rank ? (
+            <View style={[styles.rankBadge, d.rank <= 3 ? styles.rankBadgeTop : null]}>
+              <Text style={styles.rankBadgeText}>{d.rank}</Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.updateBody}>
+          <View style={styles.titleRow}>
+            <Text style={styles.updateTitle} numberOfLines={1}>
+              {d.title}
+            </Text>
+            {d.platform ? (
+              <View style={styles.platformChip}>
+                <Text style={styles.platformChipText}>{d.platform}</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text style={styles.metaText} numberOfLines={1}>
+            {[...(d.tags || []), d.heat].filter(Boolean).join(' · ')}
+          </Text>
+          {d.description ? (
+            <Text style={styles.summaryText} numberOfLines={2}>
+              {d.description}
+            </Text>
+          ) : null}
+          {d.reason ? (
+            <Text style={styles.reasonText} numberOfLines={2}>
+              {isZh ? '推荐理由：' : 'Why: '}
+              {d.reason}
+            </Text>
+          ) : null}
+          <View style={styles.actionRow}>
+            {followed ? (
+              <Text style={styles.followedText}>{isZh ? '✓ 已追番' : '✓ Following'}</Text>
+            ) : (
+              <Pressable
+                style={styles.followButton}
+                disabled={busyId != null}
+                onPress={() => runAction({ action: 'follow', id: d.id }, `f${d.id}`)}
+              >
+                <Text style={styles.followButtonText}>
+                  {busyId === `f${d.id}` ? (isZh ? '添加中…' : 'Adding…') : isZh ? '+ 追番' : '+ Follow'}
+                </Text>
+              </Pressable>
+            )}
+            {!followed ? (
+              <Pressable disabled={busyId != null} onPress={() => runAction({ action: 'dismiss', id: d.id }, `d${d.id}`)} hitSlop={8}>
+                <Text style={styles.dismissText}>{isZh ? '不感兴趣' : 'Not for me'}</Text>
+              </Pressable>
+            ) : null}
+            {d.source_url ? (
+              <Pressable onPress={() => openUrl(d.source_url)} hitSlop={8}>
+                <Text style={styles.dismissText}>{isZh ? '来源' : 'Source'}</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </View>
     );
   };
 
@@ -225,13 +367,7 @@ export default function EntertainmentScreen() {
     return (
       <View key={show.slug} style={styles.showCard}>
         <Pressable style={styles.showRow} onPress={() => setExpanded(open ? null : show.slug)}>
-          {show.cover_url ? (
-            <Image source={{ uri: show.cover_url }} style={styles.cover} />
-          ) : (
-            <View style={[styles.cover, styles.coverPlaceholder]}>
-              <Text style={styles.coverPlaceholderText}>{show.title.slice(0, 1)}</Text>
-            </View>
-          )}
+          <Cover uri={imageSrc(show.cover)} title={show.title} />
           <View style={styles.showInfo}>
             <View style={styles.titleRow}>
               <Text style={styles.showTitle} numberOfLines={1}>
@@ -293,11 +429,16 @@ export default function EntertainmentScreen() {
                   .join('  ') +
                 (show.last_checked_at ? (isZh ? ` · 检查于 ${relativeTime(show.last_checked_at, true)}` : ` · checked ${relativeTime(show.last_checked_at, false)}`) : '')}
             </Text>
-            {show.watch_url ? (
-              <Pressable onPress={() => openUrl(show.watch_url)} hitSlop={8}>
-                <Text style={styles.linkText}>{isZh ? `去 ${show.platform || '官方平台'} 看 →` : 'Watch →'}</Text>
+            <View style={styles.actionRow}>
+              {show.watch_url ? (
+                <Pressable onPress={() => openUrl(show.watch_url)} hitSlop={8}>
+                  <Text style={styles.linkText}>{isZh ? `去 ${show.platform || '官方平台'} 看 →` : 'Watch →'}</Text>
+                </Pressable>
+              ) : null}
+              <Pressable disabled={busyId != null} onPress={() => runAction({ action: 'unfollow', slug: show.slug }, `u${show.slug}`)} hitSlop={8}>
+                <Text style={styles.dismissText}>{isZh ? '取消追番' : 'Unfollow'}</Text>
               </Pressable>
-            ) : null}
+            </View>
           </View>
         ) : null}
       </View>
@@ -341,6 +482,37 @@ export default function EntertainmentScreen() {
               <Text style={styles.sectionMeta}>{isZh ? `${data.shows.length} 部` : `${data.shows.length} shows`}</Text>
             </View>
             {data.shows.map(renderShow)}
+
+            {data.discoveries && (data.discoveries.hot.length || data.discoveries.forYou.length) ? (
+              <>
+                {data.discoveries.forYou.length ? (
+                  <>
+                    <View style={styles.sectionHeader}>
+                      <Text style={styles.sectionTitle}>{isZh ? '为你推荐' : 'For you'}</Text>
+                    </View>
+                    {data.discoveries.forYou.map((d) => renderDiscovery(d, false))}
+                  </>
+                ) : null}
+                {data.discoveries.hot.length ? (
+                  <>
+                    <View style={styles.sectionHeader}>
+                      <Text style={styles.sectionTitle}>{isZh ? 'AI 漫剧热榜' : 'Hot AI dramas'}</Text>
+                      {data.discoveries.updatedAt ? (
+                        <Text style={styles.sectionMeta}>
+                          {isZh ? `每周更新 · ${relativeTime(new Date(data.discoveries.updatedAt).toISOString(), true)}` : `weekly · ${relativeTime(new Date(data.discoveries.updatedAt).toISOString(), false)}`}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {data.discoveries.hot.map((d) => renderDiscovery(d, true))}
+                    <Text style={styles.sourceText}>
+                      {isZh ? '榜单由 AI 汇总自红果漫剧热播榜、DataEye 漫剧榜等公开榜单和报道。' : 'Compiled by AI from public rankings and reports.'}
+                    </Text>
+                  </>
+                ) : null}
+              </>
+            ) : data.discoverDue ? (
+              <Text style={styles.emptyText}>{isZh ? '正在生成 AI 漫剧热榜和推荐…' : 'Building the chart and recommendations…'}</Text>
+            ) : null}
           </>
         ) : null}
       </View>
@@ -399,8 +571,33 @@ const styles = StyleSheet.create({
   },
   showRow: { flexDirection: 'row', alignItems: 'center', padding: 10, gap: 10 },
   cover: { width: 48, height: 64, borderRadius: 6, backgroundColor: '#e2e8f0' },
+  coverSm: { width: 44, height: 58, borderRadius: 6, backgroundColor: '#e2e8f0' },
   coverPlaceholder: { alignItems: 'center', justifyContent: 'center' },
-  coverPlaceholderText: { fontSize: 18, fontWeight: '700', color: '#64748b' },
+  coverPlaceholderText: { fontSize: 20, fontWeight: '800', color: '#ffffff' },
+  updateRow: { flexDirection: 'row', gap: 10 },
+  updateBody: { flex: 1, gap: 4 },
+  rankBadge: {
+    position: 'absolute',
+    top: -6,
+    left: -6,
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    paddingHorizontal: 4,
+    backgroundColor: '#475569',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#ffffff',
+  },
+  rankBadgeTop: { backgroundColor: '#e2361d' },
+  rankBadgeText: { fontSize: 11, fontWeight: '800', color: '#ffffff' },
+  reasonText: { fontSize: 12, color: '#7c2d12', lineHeight: 17 },
+  actionRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginTop: 4, flexWrap: 'wrap' },
+  followButton: { backgroundColor: '#0f766e', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 4 },
+  followButtonText: { color: '#ffffff', fontSize: 12, fontWeight: '700' },
+  followedText: { color: '#0f766e', fontSize: 12, fontWeight: '700' },
+  dismissText: { color: '#94a3b8', fontSize: 12 },
   showInfo: { flex: 1, gap: 3 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   showTitle: { fontSize: 15, fontWeight: '700', color: '#0f172a', flexShrink: 1 },

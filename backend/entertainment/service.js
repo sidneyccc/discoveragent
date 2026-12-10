@@ -1,6 +1,10 @@
 // Read model for the Entertainment page, plus usage tracking.
 const { query, isDatabaseConfigured } = require('./db');
 const { runDueCrawls, countDueTargets } = require('./crawler');
+const { cachedImageKeys } = require('./images');
+const { getDiscoveries, isDiscoveryDue, runDiscovery } = require('./discovery');
+
+const imageUrl = (key) => `/api/entertainment?image=${encodeURIComponent(key)}`;
 
 async function recordVisit() {
   await query(
@@ -46,10 +50,18 @@ async function getEntertainmentPayload() {
   const meta = (
     await query(`SELECT max(last_run_at) AS last_crawl_at FROM crawl_targets`)
   ).rows[0];
+  const images = await cachedImageKeys();
+  const coverFor = (key, fallback) => (images.has(key) ? imageUrl(key) : fallback || null);
+  for (const sh of shows) sh.cover = coverFor(`show:${sh.slug}`, null);
+  for (const u of updates) u.cover = coverFor(`show:${u.slug}`, null);
+  const discoveries = await getDiscoveries();
+  for (const list of [discoveries.hot, discoveries.forYou]) for (const d of list) d.cover = coverFor(`disc:${d.id}`, null);
   return {
     configured: true,
     shows,
     updates,
+    discoveries,
+    discoverDue: await isDiscoveryDue(),
     due: await countDueTargets(),
     lastCrawlAt: meta.last_crawl_at,
     generatedAt: new Date().toISOString(),
@@ -61,7 +73,9 @@ async function runScheduledEntertainmentRefresh() {
   if (!isDatabaseConfigured()) return { skipped: 'no-database' };
   const lastVisit = await getLastVisitAt();
   if (!lastVisit || Date.now() - lastVisit > 24 * 3600 * 1000) return { skipped: 'paused-idle' };
-  return runDueCrawls({ budgetMs: 200000, limit: 30 });
+  const crawl = await runDueCrawls({ budgetMs: 200000, limit: 30 });
+  const discovery = await runDiscovery().catch((e) => ({ error: String(e && e.message) }));
+  return { ...crawl, discovery };
 }
 
 module.exports = { getEntertainmentPayload, recordVisit, getLastVisitAt, runScheduledEntertainmentRefresh, isDatabaseConfigured };

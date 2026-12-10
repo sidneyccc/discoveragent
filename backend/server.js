@@ -300,7 +300,10 @@ const server = http.createServer((req, res) => {
       return res;
     };
     req.query = Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
-    entertainmentRoute(req, res);
+    (async () => {
+      if (req.method === 'POST') req.body = await readJsonBody(req).catch(() => ({}));
+      await entertainmentRoute(req, res);
+    })();
     return;
   }
 

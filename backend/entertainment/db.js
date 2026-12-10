@@ -141,6 +141,40 @@ const MIGRATIONS = [
     FROM show_sources s JOIN shows sh ON sh.id = s.show_id
    WHERE t.show_source_id = s.id AND s.domain_id = 'ai_search' AND COALESCE(sh.premise_source, '') <> 'ai';
   `,
+  // 4: flexible extra fields, cached cover images, discovery lists (charts + recommendations).
+  `
+  ALTER TABLE shows ADD COLUMN IF NOT EXISTS extra jsonb NOT NULL DEFAULT '{}'::jsonb;
+  ALTER TABLE episodes ADD COLUMN IF NOT EXISTS extra jsonb NOT NULL DEFAULT '{}'::jsonb;
+  CREATE TABLE IF NOT EXISTS images (
+    key text PRIMARY KEY,
+    source_url text,
+    content_type text,
+    bytes bytea,
+    error text,
+    fetched_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS discoveries (
+    id serial PRIMARY KEY,
+    list_key text NOT NULL,
+    rank integer,
+    title text NOT NULL,
+    platform text,
+    kind text,
+    tags text[] NOT NULL DEFAULT '{}',
+    description text,
+    reason text,
+    heat text,
+    cover_url text,
+    source_url text,
+    source_name text,
+    extra jsonb NOT NULL DEFAULT '{}'::jsonb,
+    status text NOT NULL DEFAULT 'new',
+    first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (list_key, title)
+  );
+  UPDATE shows SET schedule = schedule || '{"cadenceHours": 72}'::jsonb WHERE kind = 'ai_drama';
+  `,
 ];
 
 async function ensureSchema() {

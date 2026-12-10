@@ -186,9 +186,10 @@ Search Chinese sources (the official platform, Baidu Baike, news, Bangumi, Weibo
  "status": "airing"|"finished"|"upcoming"|"unknown",
  "schedule_note": "short Chinese text like 每周六 11:00 or 日更"|null,
  "premise": "2-3 sentence Simplified Chinese summary of what the show is about"|null,
- "recent_episodes": [{"number": number, "date": "YYYY-MM-DD"|null, "title": string|null, "summary": "1-2 sentence Simplified Chinese recap"|null}],
+ "recent_episodes": [{"number": number, "date": "YYYY-MM-DD"|null, "title": string|null, "summary": "one short Simplified Chinese sentence"|null}],
  "next_season_note": "Simplified Chinese note about upcoming seasons"|null}
-List at most 5 recent_episodes, newest first. Use null when unsure; never guess numbers.`;
+List at most 3 recent_episodes, newest first. Each episode summary is ONE short sentence that says roughly what happens, without major spoilers.
+Use null when unsure; never guess numbers.`;
 }
 
 function extractJson(text) {
@@ -208,6 +209,27 @@ function getClaude() {
     anthropic = new Anthropic({ apiKey: key, maxRetries: 1 });
   }
   return anthropic;
+}
+
+// One Claude request with server-side web tools; returns the parsed JSON reply.
+async function claudeSearchJson(prompt, { maxUses = 4, fetchPages = false, maxTokens = 4000, timeoutMs = 50000 } = {}) {
+  const client = getClaude();
+  const model = process.env.CLAUDE_MODEL || 'claude-haiku-5-5';
+  const tools = [{ type: 'web_search_20260318', name: 'web_search', max_uses: maxUses }];
+  if (fetchPages) tools.push({ type: 'web_fetch_20260318', name: 'web_fetch', max_uses: 3 });
+  const messages = [{ role: 'user', content: prompt }];
+  let response;
+  for (let turn = 0; turn < 3; turn += 1) {
+    response = await client.messages.create(
+      { model, max_tokens: maxTokens, output_config: { effort: 'low' }, tools, messages },
+      { timeout: timeoutMs }
+    );
+    if (response.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: response.content });
+  }
+  if (response.stop_reason === 'refusal') throw new Error('AI search was declined');
+  const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return { data: extractJson(text), model: response.model };
 }
 
 async function aiWebSearchAdapter({ show }) {
@@ -275,7 +297,7 @@ Platform: ${show.platform || 'unknown'}
 Episode: ${episode.number}${episode.title ? ` 「${episode.title}」` : ''}${episode.aired_at ? `, aired ${String(episode.aired_at).slice(0, 10)}` : ''}
 
 Look for episode guides, Bilibili/Baidu/Weibo/Douban discussion, or news. Reply with ONLY one JSON object:
-{"summary": "2-3 sentence Simplified Chinese recap of the main plot events of THIS episode"|null}
+{"summary": "1-2 short Simplified Chinese sentences on what THIS episode is about, light on spoilers"|null}
 Use null if you cannot find this specific episode; never invent events.`;
   const messages = [{ role: 'user', content: prompt }];
   let response;
@@ -306,4 +328,26 @@ const ADAPTERS = {
   ai_web_search: aiWebSearchAdapter,
 };
 
-module.exports = { ADAPTERS, extractJson, aiSearchPrompt, searchEpisodeRecap, RECAP_PROMPT_VERSION };
+// Finds an official poster/cover image URL for a show that public databases don't have.
+async function findCoverImage(show) {
+  const prompt = `Find an official poster or cover image for this Chinese show and return a direct image URL.
+Show: ${show.title}${show.aliases && show.aliases.length ? ` (also known as: ${show.aliases.join(', ')})` : ''}
+Platform: ${show.platform || 'unknown'}
+Search for the show's official page, Baidu Baike entry, news article or press poster. Prefer the og:image or poster
+image of an official or news page. Reply with ONLY one JSON object:
+{"image_url": "https://... direct .jpg/.png/.webp URL"|null, "page_url": "https://page where you found it"|null}`;
+  const { data } = await claudeSearchJson(prompt, { maxUses: 3, fetchPages: true, maxTokens: 2000 });
+  return { imageUrl: data.image_url || null, pageUrl: data.page_url || null };
+}
+
+module.exports = {
+  ADAPTERS,
+  extractJson,
+  aiSearchPrompt,
+  searchEpisodeRecap,
+  RECAP_PROMPT_VERSION,
+  claudeSearchJson,
+  findCoverImage,
+  fetchJson,
+  BROWSER_UA,
+};

@@ -68,7 +68,9 @@ async function countDueTargets() {
               WHERE e.summary IS NULL AND COALESCE(e.aired_at, e.first_seen_at) > now() - interval '21 days'
                 AND (SELECT count(*) FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%') < 3
                 AND NOT EXISTS (SELECT 1 FROM ai_tasks a WHERE a.kind = 'episode_recap' AND a.input_hash LIKE 'ep:' || e.id::text || ':%'
-                                  AND a.created_at > now() - interval '2 days')) AS n`
+                                  AND a.created_at > now() - interval '2 days'))
+          + (SELECT count(*) FROM shows sh WHERE sh.active AND NOT EXISTS (
+               SELECT 1 FROM images i WHERE i.key = 'show:' || sh.slug AND (i.bytes IS NOT NULL OR i.fetched_at > now() - interval '7 days'))) AS n`
   );
   return Number(rows[0].n);
 }
@@ -117,11 +119,12 @@ async function storeResult(row, result) {
   }
   const s = result.show || {};
   const scheduleNote = s.scheduleNote && !(row.schedule && row.schedule.note) ? s.scheduleNote : null;
-  // The AI search writes a proper "what is this show about"; platform blurbs are often promos.
+  // The AI search writes "what is this show about" once; platform blurbs are often promos.
+  // After that the premise is kept, so it is not regenerated on every check.
   const isAi = row.adapter === 'ai_web_search';
   await query(
     `UPDATE shows SET
-       premise = CASE WHEN $8 AND $2::text IS NOT NULL THEN $2 ELSE COALESCE(premise, $2) END,
+       premise = CASE WHEN $8 AND $2::text IS NOT NULL AND premise_source IS DISTINCT FROM 'ai' THEN $2 ELSE COALESCE(premise, $2) END,
        premise_source = CASE WHEN $8 AND $2::text IS NOT NULL THEN 'ai' WHEN premise IS NULL AND $2::text IS NOT NULL THEN 'source' ELSE premise_source END,
        cover_url = COALESCE(cover_url, $3),
        watch_url = COALESCE($4, watch_url),
@@ -241,8 +244,14 @@ async function runDueCrawls({ limit = 12, budgetMs = 45000, force = false, slugs
   await runDomains(lists.filter((l) => l[0].adapter !== 'ai_web_search'));
   await runDomains(lists.filter((l) => l[0].adapter === 'ai_web_search'));
   const remaining = budgetMs - (Date.now() - started);
-  const recaps = remaining > 15000 ? await fillEpisodeRecaps({ limit: 4, budgetMs: remaining - 5000 }) : [];
-  return { ran: results.length, durationMs: Date.now() - started, results, recaps };
+  const [recaps, covers] =
+    remaining > 15000
+      ? await Promise.all([
+          fillEpisodeRecaps({ limit: 4, budgetMs: remaining - 5000 }),
+          require('./images').ensureCovers({ limit: 6, budgetMs: remaining - 5000 }),
+        ])
+      : [[], []];
+  return { ran: results.length, durationMs: Date.now() - started, results, recaps, covers };
 }
 
 // Recaps for recently aired episodes that have none, newest first. Each episode is tried
