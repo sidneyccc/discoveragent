@@ -135,6 +135,12 @@ const MIGRATIONS = [
     latest_episode_at = (SELECT max(aired_at) FROM episodes WHERE show_id = sh.id),
     premise_source = CASE WHEN premise IS NULL THEN NULL ELSE 'source' END;
   `,
+  // 3: re-run the AI search once for shows whose premise is still a platform blurb.
+  `
+  UPDATE crawl_targets t SET next_run_at = now()
+    FROM show_sources s JOIN shows sh ON sh.id = s.show_id
+   WHERE t.show_source_id = s.id AND s.domain_id = 'ai_search' AND COALESCE(sh.premise_source, '') <> 'ai';
+  `,
 ];
 
 async function ensureSchema() {
