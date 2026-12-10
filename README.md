@@ -53,6 +53,8 @@ How often refreshes happen follows how much the app is used:
 - The "Learn more" detail for the **top 3** ranked stories is generated on the server right after ranking
   (once per refresh, stored with the digest and in the ask cache), so opening them is instant. Other cards
   request their detail only when tapped.
+- Every opened detail is kept for 72h in the browser (localStorage) and on the server (ask cache), so
+  re-opening a story, even after a page reload, is instant.
 - "Discover Latest Highlights" always forces a rebuild.
 
 Per-source feed configuration lives in `backend/news-sources.js` (`SOURCE_FEEDS`). Reuters and AP have no

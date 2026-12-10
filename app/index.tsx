@@ -267,6 +267,45 @@ async function readWorkflowStream(res: Response, onEvent: (event: any) => void, 
   return result;
 }
 
+// "Learn more" details persist in localStorage so re-opening a story is instant even after a reload.
+const NEWS_DETAIL_STORE_KEY = 'discoveragent:news-details';
+const NEWS_DETAIL_KEEP_MS = 72 * 60 * 60 * 1000;
+const NEWS_DETAIL_MAX_ENTRIES = 60;
+
+function canUseLocalStorage() {
+  return Platform.OS === 'web' && typeof window !== 'undefined' && !!window.localStorage;
+}
+
+function loadStoredNewsDetails(now = Date.now()): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!canUseLocalStorage()) return map;
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(NEWS_DETAIL_STORE_KEY) || '{}');
+    Object.entries(raw || {})
+      .filter(([, v]: [string, any]) => v && typeof v.text === 'string' && now - Number(v.ts) < NEWS_DETAIL_KEEP_MS)
+      .sort((a: any, b: any) => Number(a[1].ts) - Number(b[1].ts))
+      .forEach(([k, v]: [string, any]) => map.set(k, v.text));
+  } catch {
+    // Ignore corrupt storage.
+  }
+  return map;
+}
+
+function storeNewsDetail(key: string, text: string, now = Date.now()) {
+  if (!canUseLocalStorage()) return;
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(NEWS_DETAIL_STORE_KEY) || '{}') || {};
+    raw[key] = { ts: now, text };
+    const kept = Object.entries(raw)
+      .filter(([, v]: [string, any]) => v && now - Number(v.ts) < NEWS_DETAIL_KEEP_MS)
+      .sort((a: any, b: any) => Number(b[1].ts) - Number(a[1].ts))
+      .slice(0, NEWS_DETAIL_MAX_ENTRIES);
+    window.localStorage.setItem(NEWS_DETAIL_STORE_KEY, JSON.stringify(Object.fromEntries(kept)));
+  } catch {
+    // Storage full or unavailable: the in-memory cache still works.
+  }
+}
+
 function recordLocalVisit(now = Date.now()): number[] {
   if (Platform.OS !== 'web' || typeof window === 'undefined' || !window.localStorage) return [now];
   try {
@@ -343,7 +382,12 @@ export default function HomeScreen() {
   const [sourceViewportWidth, setSourceViewportWidth] = useState(0);
   const [sourceContentWidth, setSourceContentWidth] = useState(0);
   const [isSourceListInteracting, setIsSourceListInteracting] = useState(false);
-  const newsDetailCacheRef = useRef<Map<string, string>>(new Map());
+  const newsDetailCacheRef = useRef<Map<string, string> | null>(null);
+  if (newsDetailCacheRef.current === null) newsDetailCacheRef.current = loadStoredNewsDetails();
+  const setNewsDetailCache = (key: string, text: string) => {
+    newsDetailCacheRef.current!.set(key, text);
+    storeNewsDetail(key, text);
+  };
   const newsDetailInFlightRef = useRef<Map<string, Promise<string>>>(new Map());
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<any>(null);
@@ -624,7 +668,7 @@ export default function HomeScreen() {
   // Top stories' "Learn more" details are pre-generated on the server; keep them so taps are instant.
   const seedNewsDetail = (card: unknown, detail: unknown) => {
     if (typeof card !== 'string' || typeof detail !== 'string' || !card.trim() || !detail.trim()) return;
-    newsDetailCacheRef.current.set(getNewsDetailCacheKey(card.trim()), detail);
+    setNewsDetailCache(getNewsDetailCacheKey(card.trim()), detail);
   };
 
   const applyWorkflowResponse = (data: any, cacheHitOverride?: boolean) => {
@@ -694,7 +738,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
     }
 
     const cacheKey = getNewsDetailCacheKey(trimmed);
-    const cachedText = newsDetailCacheRef.current.get(cacheKey);
+    const cachedText = newsDetailCacheRef.current!.get(cacheKey);
     if (cachedText) return cachedText;
 
     const existingInFlight = newsDetailInFlightRef.current.get(cacheKey);
@@ -733,7 +777,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
 
       const answer = typeof data?.answer === 'string' ? data.answer.trim() : '';
       const detailText = answer || (isZh ? '未返回该新闻的详细内容。' : 'No detail returned for this news item.');
-      newsDetailCacheRef.current.set(cacheKey, detailText);
+      setNewsDetailCache(cacheKey, detailText);
       return detailText;
     })();
 

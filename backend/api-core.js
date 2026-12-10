@@ -20,7 +20,8 @@ const SOURCE_SUMMARY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 // How long a digest is kept at all (serving stale is fine; freshness is decided per request).
 const SOURCE_WORKFLOW_CACHE_TTL_MS = 72 * 60 * 60 * 1000;
 const SOURCE_WORKFLOW_CACHE_TTL_SEC = Math.floor(SOURCE_WORKFLOW_CACHE_TTL_MS / 1000);
-const ASK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// News details stay valid as long as the digest they belong to (kept 72h).
+const ASK_CACHE_TTL_MS = 72 * 60 * 60 * 1000;
 const ASK_CACHE_TTL_SEC = Math.floor(ASK_CACHE_TTL_MS / 1000);
 const METRICS_RECENT_REQUEST_LIMIT = 120;
 const METRICS_RECENT_REFRESH_LIMIT = 120;

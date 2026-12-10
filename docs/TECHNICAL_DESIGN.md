@@ -64,7 +64,7 @@ Freshness follows usage (`getFreshnessPolicy` in `backend/api-core.js`, mirrored
 Storage:
 - Server digest cache kept 72h (memory + optional Redis); staleness is decided per request.
 - Browser keeps the last digest 72h in localStorage and a 7-day visit log (`discoveragent:visits`).
-- Ask/news-detail cache: 6h.
+- Ask/news-detail cache: 72h (server, memory + Redis); the browser also keeps opened details 72h in localStorage (`discoveragent:news-details`, max 60).
 
 Scheduled refresh (`runUsageAwareRefresh`):
 - Vercel Cron daily at 01:00 UTC; local server checks hourly.
