@@ -213,3 +213,15 @@ interface SourceAdapter {
 2. **阶段 2：剧情**：`premise`、`episode_recap`、`catch_up_recap`，剧详情页。
 3. **阶段 3：发现**：候选池抓取、`recommend`、👍 / 👎 反馈。
 4. **之后**：`html_selectors` 通用网页适配器、网站健康度面板（放进现有仪表盘）。
+
+## 实现状态（第 1 阶段，已上线）
+
+- 数据库：Neon Postgres（`DATABASE_URL`），首次请求时自动建表并写入初始数据（`backend/entertainment/db.js`、`seed.js`）。
+  已实现的表：`domains`、`shows`、`show_sources`、`episodes`、`crawl_targets`、`crawl_runs`、`ai_tasks`、`app_state`。
+  不记录观看进度：默认已看到最新一集，“新集”指最近 7 天首次发现的集。
+- 适配器（`adapters.js`）：`bangumi_api`（api.bgm.tv）、`bilibili_pgc`（B站番剧接口）、`ai_web_search`（Claude 联网搜索，输出 JSON）。
+- 调度（`crawler.js`）：先跑免费的官方来源，再跑 AI 搜索；某部剧的官方来源正常时，AI 搜索只补简介、不写集数，并改为每 7 天一次。
+  周更剧在播出后 1 小时检查，日更按 24 小时，完结剧每周一次，失败按 6h→12h→…最长 3 天退避。
+- 接口：`GET /api/entertainment?visit=1`（读数据并记录访问）、`POST /api/entertainment`（运行到期的抓取）。
+  页面打开后如有到期任务，会在后台静默调用 POST。每日定时任务只在最近 24 小时打开过娱乐页时才抓取。
+- 加新剧：在 `seed.js` 的 `SHOWS` 里加一项（片名、别名、平台、来源），部署后自动写入数据库。

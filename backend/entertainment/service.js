@@ -1,0 +1,67 @@
+// Read model for the Entertainment page, plus usage tracking.
+const { query, isDatabaseConfigured } = require('./db');
+const { runDueCrawls, countDueTargets } = require('./crawler');
+
+async function recordVisit() {
+  await query(
+    `INSERT INTO app_state (key, value, updated_at) VALUES ('entertainment_last_visit', to_jsonb(now()), now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
+  );
+}
+
+async function getLastVisitAt() {
+  const { rows } = await query(`SELECT updated_at FROM app_state WHERE key = 'entertainment_last_visit'`);
+  return rows[0] ? new Date(rows[0].updated_at).getTime() : 0;
+}
+
+async function getEntertainmentPayload() {
+  const shows = (
+    await query(
+      `SELECT sh.id, sh.slug, sh.title, sh.aliases, sh.kind, sh.status, sh.platform, sh.watch_url, sh.schedule, sh.premise,
+              sh.tags, sh.cover_url, sh.latest_episode::float AS latest_episode, sh.latest_episode_at, sh.next_season_note,
+              sh.last_checked_at,
+              (SELECT count(*)::int FROM episodes e WHERE e.show_id = sh.id AND e.first_seen_at > now() - interval '7 days') AS new_count_7d,
+              COALESCE((SELECT json_agg(x ORDER BY x.number DESC) FROM (
+                 SELECT number::float AS number, title, aired_at, summary, url, first_seen_at FROM episodes e
+                  WHERE e.show_id = sh.id ORDER BY e.number DESC LIMIT 6) x), '[]'::json) AS recent_episodes,
+              COALESCE((SELECT json_agg(json_build_object('domain', s.domain_id, 'url', s.url, 'status', t.last_status,
+                         'lastRunAt', t.last_run_at, 'nextRunAt', t.next_run_at, 'error', t.last_error) ORDER BY s.priority)
+                 FROM show_sources s LEFT JOIN crawl_targets t ON t.show_source_id = s.id WHERE s.show_id = sh.id), '[]'::json) AS sources
+         FROM shows sh WHERE sh.active
+        ORDER BY (sh.status = 'finished'), sh.latest_episode_at DESC NULLS LAST, sh.id`
+    )
+  ).rows;
+  const updates = (
+    await query(
+      `SELECT sh.slug, sh.title, sh.platform, sh.watch_url, count(*)::int AS count,
+              max(e.number)::float AS latest_number, max(e.first_seen_at) AS first_seen_at,
+              (array_agg(e.title ORDER BY e.number DESC))[1] AS latest_title,
+              (array_agg(e.summary ORDER BY e.number DESC))[1] AS latest_summary,
+              (array_agg(e.url ORDER BY e.number DESC))[1] AS latest_url
+         FROM episodes e JOIN shows sh ON sh.id = e.show_id AND sh.active
+        WHERE e.first_seen_at > now() - interval '7 days'
+        GROUP BY sh.id ORDER BY max(e.first_seen_at) DESC`
+    )
+  ).rows;
+  const meta = (
+    await query(`SELECT max(last_run_at) AS last_crawl_at FROM crawl_targets`)
+  ).rows[0];
+  return {
+    configured: true,
+    shows,
+    updates,
+    due: await countDueTargets(),
+    lastCrawlAt: meta.last_crawl_at,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+// Scheduled refresh: only while the page is in use (opened within the last day).
+async function runScheduledEntertainmentRefresh() {
+  if (!isDatabaseConfigured()) return { skipped: 'no-database' };
+  const lastVisit = await getLastVisitAt();
+  if (!lastVisit || Date.now() - lastVisit > 24 * 3600 * 1000) return { skipped: 'paused-idle' };
+  return runDueCrawls({ budgetMs: 200000, limit: 30 });
+}
+
+module.exports = { getEntertainmentPayload, recordVisit, getLastVisitAt, runScheduledEntertainmentRefresh, isDatabaseConfigured };

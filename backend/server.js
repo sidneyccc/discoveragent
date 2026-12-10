@@ -16,6 +16,7 @@ const {
 } = require('./api-core');
 
 const sourceWorkflowRoute = require('../api/source-workflow');
+const entertainmentRoute = require('../api/entertainment');
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 3001);
@@ -285,6 +286,21 @@ const server = http.createServer((req, res) => {
       };
       await sourceWorkflowRoute(req, res);
     })();
+    return;
+  }
+
+  if (req.url && req.url.split('?')[0] === '/api/entertainment') {
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (payload) => {
+      if (!res.getHeader('Content-Type')) res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(payload));
+      return res;
+    };
+    req.query = Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
+    entertainmentRoute(req, res);
     return;
   }
 

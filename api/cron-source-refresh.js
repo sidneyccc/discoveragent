@@ -71,6 +71,12 @@ module.exports = async function handler(req, res) {
   try {
     // Refreshes only languages that were used in the last 24h and whose digest is due.
     const results = await runUsageAwareRefresh({ sources, languages, trigger: 'vercel-cron' });
+    let entertainment = null;
+    try {
+      entertainment = await require('../backend/entertainment/service').runScheduledEntertainmentRefresh();
+    } catch (error) {
+      entertainment = { error: String((error && error.message) || error) };
+    }
 
     recordApiUsage({
       endpoint,
@@ -84,6 +90,7 @@ module.exports = async function handler(req, res) {
       checkedAt: new Date().toISOString(),
       sourceCount: sources.length,
       results,
+      entertainment,
     });
   } catch (error) {
     if (error instanceof ApiError) {

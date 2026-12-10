@@ -22,6 +22,9 @@
     },
     "api/source-workflow.js": {
       "maxDuration": 60
+    },
+    "api/entertainment.js": {
+      "maxDuration": 60
     }
   }
 }
