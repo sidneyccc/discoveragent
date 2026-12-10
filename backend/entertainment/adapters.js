@@ -329,15 +329,20 @@ const ADAPTERS = {
 };
 
 // Finds an official poster/cover image URL for a show that public databases don't have.
+// AI web search for a poster: returns several candidate image URLs and the pages they came from,
+// because many image hosts refuse downloads from servers. The caller tries them in order.
 async function findCoverImage(show) {
-  const prompt = `Find an official poster or cover image for this Chinese show and return a direct image URL.
+  const prompt = `Find the official poster / cover image of this Chinese show (anime, 国产动画 or AI 漫剧 / 短剧).
 Show: ${show.title}${show.aliases && show.aliases.length ? ` (also known as: ${show.aliases.join(', ')})` : ''}
 Platform: ${show.platform || 'unknown'}
-Search for the show's official page, Baidu Baike entry, news article or press poster. Prefer the og:image or poster
-image of an official or news page. Reply with ONLY one JSON object:
-{"image_url": "https://... direct .jpg/.png/.webp URL"|null, "page_url": "https://page where you found it"|null}`;
-  const { data } = await claudeSearchJson(prompt, { maxUses: 3, fetchPages: true, maxTokens: 2000 });
-  return { imageUrl: data.image_url || null, pageUrl: data.page_url || null };
+Look at its 豆瓣, 百度百科, platform page (红果, 抖音, B站, 优酷, 腾讯视频, 爱奇艺), or news articles about it.
+Only return images that really are this show's poster or key art (not a logo, avatar or unrelated picture).
+Give up to 4 direct image URLs (.jpg/.png/.webp, preferably large) and up to 4 pages that show the poster.
+Reply with ONLY one JSON object:
+{"images": ["https://..."], "pages": ["https://..."]}`;
+  const { data } = await claudeSearchJson(prompt, { maxUses: 4, fetchPages: true, maxTokens: 3000 });
+  const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).filter((u) => typeof u === 'string' && /^https?:\/\//.test(u));
+  return { images: list(data.images || data.image_url).slice(0, 4), pages: list(data.pages || data.page_url).slice(0, 4) };
 }
 
 module.exports = {
@@ -348,6 +353,11 @@ module.exports = {
   RECAP_PROMPT_VERSION,
   claudeSearchJson,
   findCoverImage,
+  namesOf,
+  norm,
+  biliHeaders,
+  bgmHeaders,
+  BGM,
   fetchJson,
   BROWSER_UA,
 };

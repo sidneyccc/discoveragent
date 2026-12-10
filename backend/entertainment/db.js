@@ -175,6 +175,10 @@ const MIGRATIONS = [
   );
   UPDATE shows SET schedule = schedule || '{"cadenceHours": 72}'::jsonb WHERE kind = 'ai_drama';
   `,
+  // 5: covers now come from more sources (Bangumi, Bilibili, Douban, AI), so retry every failed one.
+  `
+  DELETE FROM images WHERE bytes IS NULL;
+  `,
 ];
 
 async function ensureSchema() {

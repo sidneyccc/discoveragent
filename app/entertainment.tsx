@@ -146,20 +146,54 @@ function statusLine(show: Show, isZh: boolean) {
   return parts.join(' · ');
 }
 
-const PLACEHOLDER_COLORS = ['#7c2d12', '#1e3a8a', '#581c87', '#065f46', '#9f1239', '#78350f'];
+// Generated anime-style poster for shows with no cover image: a themed gradient, speed lines,
+// screentone dots and the title in bold brush-like type. Pure SVG, so it costs nothing to make.
+const POSTER_THEMES: [string, string, string][] = [
+  ['#ff7a18', '#c81d25', '#2b0a3d'], // flame
+  ['#3ab0ff', '#3b37c9', '#0b1033'], // night sky
+  ['#b46bff', '#6a1fb5', '#1c0630'], // spirit
+  ['#2ee6a6', '#0f766e', '#04201d'], // jade
+  ['#ffd166', '#e85d04', '#370617'], // sunset
+  ['#ff5c8a', '#a4133c', '#25010f'], // crimson
+];
+
+function hashOf(text: string) {
+  return [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+}
+
+function escapeXml(text: string) {
+  return text.replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c] as string);
+}
+
+function posterDataUri(title: string) {
+  const h = hashOf(title);
+  const [a, b, c] = POSTER_THEMES[h % POSTER_THEMES.length];
+  const chars = [...title.replace(/[，,：:！!？?·\s《》]/g, '')];
+  const big = escapeXml(chars[0] || '?');
+  const rest = escapeXml(chars.slice(0, 6).join(''));
+  const lines = Array.from({ length: 14 }, (_, i) => {
+    const angle = ((i * 360) / 14 + (h % 25)) * (Math.PI / 180);
+    const x = 60 + Math.cos(angle) * 140;
+    const y = 70 + Math.sin(angle) * 140;
+    return `<line x1="60" y1="70" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#fff" stroke-opacity="0.13" stroke-width="${(i % 3) + 1.5}"/>`;
+  }).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 160">
+<defs><radialGradient id="g" cx="0.5" cy="0.42" r="0.75"><stop offset="0" stop-color="${a}"/><stop offset="0.55" stop-color="${b}"/><stop offset="1" stop-color="${c}"/></radialGradient>
+<pattern id="d" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="0.9" fill="#000" fill-opacity="0.22"/></pattern></defs>
+<rect width="120" height="160" fill="url(#g)"/>${lines}
+<rect y="104" width="120" height="56" fill="url(#d)"/>
+<path d="M-5 120 L125 96" stroke="#fff" stroke-width="2" stroke-opacity="0.75"/>
+<text x="60" y="92" text-anchor="middle" font-size="68" font-weight="900" font-family="'PingFang SC','Noto Sans SC','Microsoft YaHei',sans-serif" fill="#fff" stroke="#120318" stroke-width="5" paint-order="stroke" transform="skewX(-8) translate(12 0)">${big}</text>
+${rest ? `<text x="60" y="142" text-anchor="middle" font-size="${rest.length > 4 ? 12 : 14}" font-weight="800" font-family="'PingFang SC','Noto Sans SC',sans-serif" fill="#fff" letter-spacing="1">${rest}</text>` : ''}
+</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
 
 function Cover({ uri, title, size = 'md' }: { uri: string | null; title: string; size?: 'sm' | 'md' }) {
   const [failed, setFailed] = useState(false);
   const dims = size === 'sm' ? styles.coverSm : styles.cover;
-  if (uri && !failed) {
-    return <Image source={{ uri }} style={dims} onError={() => setFailed(true)} resizeMode="cover" />;
-  }
-  const color = PLACEHOLDER_COLORS[[...title].reduce((a, c) => a + c.charCodeAt(0), 0) % PLACEHOLDER_COLORS.length];
-  return (
-    <View style={[dims, styles.coverPlaceholder, { backgroundColor: color }]}>
-      <Text style={[styles.coverPlaceholderText, size === 'sm' ? { fontSize: 14 } : null]}>{title.slice(0, 1)}</Text>
-    </View>
-  );
+  const source = uri && !failed ? uri : posterDataUri(title);
+  return <Image source={{ uri: source }} style={dims} onError={() => setFailed(true)} resizeMode="cover" />;
 }
 
 function openUrl(url: string | null | undefined) {

@@ -5,7 +5,7 @@
 const { ApiError, recordApiUsage, enforceRateLimit, getClientIpFromReq } = require('../backend/api-core');
 const { runDueCrawls } = require('../backend/entertainment/crawler');
 const { getEntertainmentPayload, recordVisit, isDatabaseConfigured } = require('../backend/entertainment/service');
-const { getImage } = require('../backend/entertainment/images');
+const { getImage, coverStatus } = require('../backend/entertainment/images');
 const { runDiscovery, followDiscovery, dismissDiscovery, unfollowShow } = require('../backend/entertainment/discovery');
 
 function cors(res) {
@@ -37,6 +37,8 @@ module.exports = async function handler(req, res) {
       res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
       return res.status(200).end(img.bytes);
     }
+
+    if (req.method === 'GET' && q.covers) return done(200, { covers: await coverStatus() });
 
     enforceRateLimit(getClientIpFromReq(req));
     let body = req.body;
