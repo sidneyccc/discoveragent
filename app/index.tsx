@@ -398,6 +398,9 @@ export default function HomeScreen() {
   const sourceAutoScrollLastTsRef = useRef(0);
   const sourceInteractionTimeoutRef = useRef<any>(null);
   const workflowRequestSeqRef = useRef(0);
+  // Timestamp of the digest on screen: older data (local cache, a slow request) never replaces it.
+  const shownGeneratedAtRef = useRef(0);
+  const manualRefreshInFlightRef = useRef(false);
   const waveFlow = useRef(new Animated.Value(0)).current;
   const waveSwell = useRef(new Animated.Value(0)).current;
   const waveDrift = useRef(new Animated.Value(0)).current;
@@ -672,6 +675,9 @@ export default function HomeScreen() {
   };
 
   const applyWorkflowResponse = (data: any, cacheHitOverride?: boolean) => {
+    const generatedTs = typeof data?.generatedAt === 'string' ? Date.parse(data.generatedAt) || 0 : 0;
+    if (generatedTs && generatedTs < shownGeneratedAtRef.current) return; // never go back to older news
+    if (generatedTs) shownGeneratedAtRef.current = generatedTs;
     if (Array.isArray(data?.newsDetails)) {
       data.newsDetails.forEach((entry: any) => seedNewsDetail(entry?.card, entry?.detail));
     }
@@ -1047,10 +1053,8 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
     }
     if (!background) setAllSourcesError('');
     if (!background && forceRefresh) {
-      setAllSourceSummaries([]);
-      setClusteredSourcesResult('');
-      setClusteredSourcesMeta('');
-      setWorkflowGeneratedAt('');
+      // Keep the current news on screen while the refresh runs; it is replaced when the new digest arrives.
+      manualRefreshInFlightRef.current = true;
       setSelectedRankedNewsIndex(null);
       setNewsDetailText('');
       setNewsDetailError('');
@@ -1118,7 +1122,10 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
             seedNewsDetail(event.card, event.detail);
           } else if (event.type === 'clustered' && typeof event.clustered === 'string') {
             setClusteredSourcesResult(event.clustered.trim());
-            if (typeof event.generatedAt === 'string') setWorkflowGeneratedAt(event.generatedAt);
+            if (typeof event.generatedAt === 'string') {
+              setWorkflowGeneratedAt(event.generatedAt);
+              shownGeneratedAtRef.current = Math.max(shownGeneratedAtRef.current, Date.parse(event.generatedAt) || 0);
+            }
           }
         });
       } else {
@@ -1130,6 +1137,7 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       if (workflowRequestSeqRef.current !== requestSeq) return null;
       applyWorkflowResponse(data);
       writeWorkflowClientCache(data);
+      if (!data?.cache?.stale) setAllSourcesError('');
       return data;
     } catch (error) {
       if (workflowRequestSeqRef.current !== requestSeq) return null;
@@ -1144,8 +1152,12 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
       } else {
         setAllSourcesError(isZh ? `无法连接 API 服务：${apiBaseUrl}` : `Could not connect to API server at ${apiBaseUrl}.`);
       }
+      // The connection may have dropped (e.g. the phone switched apps) while the server kept
+      // working: ask again shortly for whatever digest the server has now.
+      if (forceRefresh) setTimeout(() => void checkNewsFreshness(), 4000);
       return null;
     } finally {
+      if (!background && forceRefresh) manualRefreshInFlightRef.current = false;
       if (workflowRequestSeqRef.current === requestSeq) {
         setIsAllSourcesLoading(false);
         setIsBackgroundRefreshing(false);
@@ -1159,6 +1171,8 @@ ${isZh ? '5) 必须使用简体中文输出。' : '5) Output must be in English.
   // 12h (frequent use) or 24h (occasional use). If the app sat unused, the last digest
   // shows instantly and is refreshed in the background.
   const checkNewsFreshness = async () => {
+    // A manual refresh is already running: let it finish instead of starting over.
+    if (manualRefreshInFlightRef.current) return;
     const visits = recordLocalVisit();
     const maxAgeMs = getUsageMaxAgeMs(visits);
     const cached = readWorkflowClientCache();
